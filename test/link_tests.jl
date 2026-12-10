@@ -171,6 +171,9 @@ end
     end
     @test length(gw.link.outbox) == Fjage.MAX_QUEUE_LEN
     @test occursin("\"3\"", first(gw.link.outbox))
+    empty!(gw.link.outbox)
+    @test subscribe(gw, topic(gw, "queued")) == true
+    @test isempty(gw.link.outbox)
   end
   close(gw)
   @test isempty(gw.link.outbox)
@@ -374,6 +377,35 @@ end
   @test [take!(received) for _ ∈ 1:2] == ["one", "two"]
   shutdown(c)
   @test send(a, ShellExecReq(recipient=AgentID("remote"), command="three")) == false
+  close(server)
+end
+
+@agent struct LTBusyAgent end
+
+function Fjage.init(a::LTBusyAgent)
+  send(a, ShellExecReq(recipient=AgentID("remote"), command="early"))
+  foreach(i -> subscribe(a, topic(a, "busy$i")), 1:Fjage.MAX_QUEUE_LEN+44)
+end
+
+@testset "SlaveContainer subscriptions before the handshake" begin
+  received = Channel{String}(10)
+  watches = Channel{Vector{String}}(1000)
+  greeted = Set{Sockets.TCPSocket}()
+  server, port = fakemaster() do sock, json, n
+    greet(greeted, sock, json)
+    get(json, "action", nothing) == "wantsMessagesFor" && put!(watches, json["agentIDs"])
+    issend(json) && put!(received, json["message"]["data"]["command"])
+  end
+  c = SlaveContainer("127.0.0.1", port)
+  a = LTBusyAgent()
+  add(c, "busy", a)
+  @test_logs min_level=Base.CoreLogging.Warn start(c)
+  @test timedwait(() -> isready(received), 10.0) === :ok
+  @test isready(received) && take!(received) == "early"
+  @test "#busy300" ∈ take!(watches)
+  sleep(0.5)
+  @test !isready(watches)
+  shutdown(c)
   close(server)
 end
 
