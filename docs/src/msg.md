@@ -125,6 +125,22 @@ julia> msg isa GenericMessage
 true
 ```
 
+## Message types
+
+A message with only the standard fields and no data, such as a plain `AGREE` or
+`REFUSE` reply, is a `BareMessage`. This is what `Message()` creates.
+
+`receive()` and `request()` accept a message type, so that the type of the result is
+known to the caller. The type may be a union of message types:
+```julia
+rsp = request(gw, GetFileReq(recipient=shell, filename="/tmp/x"), GetFileRsp)
+rsp = request(gw, GetFileReq(recipient=shell, filename="/tmp/x"), Union{GetFileRsp,BareMessage})
+ntf = receive(gw, MyNtf, 1000)
+```
+The first call returns a `GetFileRsp`, or `nothing` if no response arrives in time
+or the response is of any other type. The second call also returns a plain reply, so
+that a refusal can be told apart from a timeout.
+
 ## API
 
 ```@autodocs

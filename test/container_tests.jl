@@ -508,6 +508,67 @@ end
   shutdown(c)
 end
 
+@testset "BareMessage" begin
+  @test Message() isa BareMessage
+  @test Message(CTReq(), Performative.AGREE) isa BareMessage
+  @test classname(BareMessage) == "org.arl.fjage.Message"
+end
+
+@testset "typed request (agent)" begin
+  c = Container()
+  start(c)
+  a = CTAgent()
+  add(c, "cta", a)
+  add(c, "echo", CTEchoAgent())
+  add(c, "plain", CTAgent())
+  req = CTReq(recipient=AgentID("echo"))
+  rsp = @inferred Union{CTMsg,Nothing} request(a, req, CTMsg, 5000)
+  @test rsp isa CTMsg
+  @test rsp.x == 42
+  @test request(a, CTReq(recipient=AgentID("echo")), CTMsg) isa CTMsg
+  @test request(a, CTReq(recipient=AgentID("plain")), CTMsg, 5000) === nothing
+  rsp = @inferred Union{CTMsg,BareMessage,Nothing} request(a, CTReq(recipient=AgentID("plain")), Union{CTMsg,BareMessage}, 5000)
+  @test rsp isa BareMessage
+  @test rsp.performative == Performative.NOT_UNDERSTOOD
+  @test request(a, CTReq(recipient=AgentID("echo")), Union{CTMsg,BareMessage}, 5000) isa CTMsg
+  @test request(a, CTReq(recipient=AgentID("nobody")), CTMsg, 200) === nothing
+  shutdown(c)
+end
+
+@testset "typed receive (agent)" begin
+  c = Container()
+  start(c)
+  a1 = CTAgent()
+  a2 = CTAgent()
+  add(c, "cta1", a1)
+  add(c, "cta2", a2)
+  @test (@inferred Union{CTMsg,Nothing} receive(a2, CTMsg)) === nothing
+  @test (@inferred Union{CTMsg,Nothing} receive(a2, CTMsg, 100)) === nothing
+  rx = @async receive(a2, CTMsg, 5000)
+  sleep(0.1)
+  send(a1, CTReq(recipient=AgentID("cta2"), performative=Performative.INFORM))
+  ctsend(a1, "cta2", 7)
+  msg = fetch(rx)
+  @test msg isa CTMsg
+  @test msg.x == 7
+  rx = @async receive(a2, Union{CTMsg,CTReq}, 5000)
+  sleep(0.1)
+  ctsend(a1, "cta2", 8)
+  @test fetch(rx) isa CTMsg
+  rx = @async receive(a2, Union{CTMsg,CTReq}, 5000)
+  sleep(0.1)
+  send(a1, CTReq(recipient=AgentID("cta2"), performative=Performative.INFORM))
+  @test fetch(rx) isa CTReq
+  rx = @async receive(a2, GenericMessage, 5000)
+  sleep(0.1)
+  ctsend(a1, "cta2", 9)
+  send(a1, GenericMessage("org.arl.fjage.test.CTUnknown"; recipient=AgentID("cta2")))
+  msg = fetch(rx)
+  @test msg isa GenericMessage
+  @test classname(msg) == "org.arl.fjage.test.CTUnknown"
+  shutdown(c)
+end
+
 @testset "function filter defined after the agent starts" begin
   c = Container()
   start(c)
@@ -522,5 +583,37 @@ end
   msg = fetch(rx)
   @test msg isa CTMsg
   @test msg.x == 7
+  shutdown(c)
+end
+
+@testset "MessageBehavior message type" begin
+  act = (a, b, msg) -> nothing
+  @test MessageBehavior(act) isa MessageBehavior{Message}
+  @test MessageBehavior(act, CTMsg) isa MessageBehavior{CTMsg}
+  @test MessageBehavior(act, Union{CTMsg,CTReq}) isa MessageBehavior{Union{CTMsg,CTReq}}
+  @test MessageBehavior(act, msg -> true) isa MessageBehavior{Message}
+  @test MessageBehavior(act, CTMsg, msg -> true) isa MessageBehavior{CTMsg}
+  @test ParameterMessageBehavior() isa MessageBehavior{ParameterReq}
+  c = Container()
+  start(c)
+  a1 = CTAgent()
+  a2 = CTAgent()
+  add(c, "cta1", a1)
+  add(c, "cta2", a2)
+  small = Int[]
+  large = Int[]
+  either = Threads.Atomic{Int}(0)
+  add(a2, MessageBehavior((a, b, msg) -> push!(small, msg.x), CTMsg, msg -> msg.x < 10))
+  add(a2, MessageBehavior((a, b, msg) -> push!(large, msg.x), CTMsg, msg -> msg.x ≥ 10))
+  add(a2, MessageBehavior((a, b, msg) -> Threads.atomic_add!(either, 1), Union{CTReq,BareMessage}))
+  sleep(0.1)
+  foreach(x -> ctsend(a1, "cta2", x), (1, 20, 2, 30))
+  @test waitfor(() -> length(small) == 2 && length(large) == 2)
+  @test small == [1, 2]
+  @test large == [20, 30]
+  @test either[] == 0
+  send(a1, CTReq(recipient=AgentID("cta2")))
+  send(a1, BareMessage(recipient=AgentID("cta2")))
+  @test waitfor(() -> either[] == 2)
   shutdown(c)
 end

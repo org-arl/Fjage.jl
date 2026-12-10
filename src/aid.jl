@@ -53,17 +53,24 @@ end
 
 """
     rsp = request(aid, msg[, timeout])
+    rsp = request(aid, msg, T[, timeout])
 
 Send a request via the gateway to the specified agent, and wait for a response. The response is returned.
 The agentID (`aid`) specified must be an "owned" agentID obtained from the `agent(gw, name)` function
 or returned by the `agentforservice(gw, service)` function. The timeout is specified in milliseconds,
 and defaults to the default timeout of the owner (1 second unless configured).
+
+If a message type `T` is specified, the result is known to be a `Union{T,Nothing}`.
+`T` may be a union of message types. A response that is not of type `T` is discarded,
+and `nothing` is returned.
 """
 function request(aid::AgentID, msg, timeout=_timeout(aid.owner))
   aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
   msg.recipient = aid
   request(aid.owner, msg, timeout)
 end
+
+request(aid::AgentID, msg, ::Type{T}, timeout=_timeout(aid.owner)) where T = _expect(request(aid, msg, timeout), T)
 
 _timeout(::Nothing) = timeout[]
 

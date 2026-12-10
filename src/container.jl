@@ -1218,9 +1218,16 @@ this behavior. A filter may be a message class, a message (to match its response
 a message ID string (to match responses to that message), or a function that takes
 the message as an argument and returns `true` to accept, `false` to reject.
 
+If the filter is a message class `T`, which may be a union of message classes, the
+result is known to be a `Union{T,Nothing}`.
+
 Lower priority numbers indicate a higher priority.
 """
-function receive(a::Agent, filt, timeout::Int=0; priority=(filt===nothing ? 0 : -100))
+receive(a::Agent, filt, timeout::Int=0; priority=(filt===nothing ? 0 : -100)) = _receive(a, filt, timeout, priority)
+receive(a::Agent, timeout::Int=0) = receive(a, nothing, timeout)
+receive(a::Agent, ::Type{T}, timeout::Int=0; priority=-100) where T = _receive(a, T, timeout, priority)::Union{T,Nothing}
+
+function _receive(a::Agent, filt, timeout, priority)
   (container(a) === nothing || !isrunning(container(a))) && return nothing
   m = lock(a._processmsg) do
     for (n, msg) ∈ enumerate(a._msgqueue)
@@ -1251,16 +1258,21 @@ function receive(a::Agent, filt, timeout::Int=0; priority=(filt===nothing ? 0 : 
   msg
 end
 
-receive(a::Agent, timeout::Int=0) = receive(a, nothing, timeout)
-
 """
     request(a::Agent, msg::Message)
     request(a::Agent, msg::Message, timeout::Int)
+    request(a::Agent, msg::Message, T)
+    request(a::Agent, msg::Message, T, timeout::Int)
 
 Send a request and wait for a response. If a timeout is specified, the call blocks
 for at most `timeout` milliseconds, and a negative timeout blocks until a response
 arrives. If no timeout is specified, the default timeout of the agent's container is
 used. Returns the response message or `nothing` if no response received.
+
+If a message class `T` is specified, the result is known to be a `Union{T,Nothing}`.
+`T` may be a union of message classes. A response that is not of class `T` is
+discarded, and `nothing` is returned. To tell such a response from a timeout, include
+its class in `T`, for example `Union{MyRsp,BareMessage}`.
 """
 function request(a::Agent, msg::Message, timeout::Int=_timeout(a))
   (container(a) === nothing || !isrunning(container(a))) && return nothing
@@ -1284,6 +1296,10 @@ function request(a::Agent, msg::Message, timeout::Int=_timeout(a))
   msg = take!(ch)
   _stop_listening(a, ch)
   msg
+end
+
+function request(a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a)) where T
+  _expect(request(a, msg, timeout), T)
 end
 
 """
@@ -1948,7 +1964,7 @@ function action(b::PoissonBehavior)
   b.agent = nothing
 end
 
-mutable struct MessageBehavior <: Behavior
+mutable struct MessageBehavior{T<:Message} <: Behavior
   agent::Union{Nothing,Agent}
   filt::Any
   block::Union{Nothing,Threads.Condition}
@@ -1961,8 +1977,9 @@ mutable struct MessageBehavior <: Behavior
 end
 
 """
-    MessageBehavior(action, millis)
-    MessageBehavior(action, filt, millis)
+    MessageBehavior(action)
+    MessageBehavior(action, filt)
+    MessageBehavior(action, T, filt)
 
 Create a behavior that runs every time a message arrives.
 The `action(a::Agent, b::Behavior, msg)` function is called when a
@@ -1973,6 +1990,14 @@ Both functions are called with similar parameters as `action`.
 If a filter `filt` is specified, only messages matching the filter trigger
 this behavior. A filter may be a message class or a function that takes the
 message as an argument and returns `true` to accept, `false` to reject.
+
+If a message class `T` is specified along with a filter `filt`, only messages
+of class `T` that match the filter trigger this behavior. This allows several
+behaviors to share the messages of one class, for example by the value of a field.
+
+The behavior is a `MessageBehavior{T}`, where `T` is the class of the messages it
+handles. `T` is the message class used as the filter, which may be a union of
+message classes, and `Message` if the filter is not a message class.
 
 If multiple `MessageBehavior` that match a message are active, only one of them
 will receive the message. The behavior to receive is the message is chosen based
@@ -2003,11 +2028,18 @@ function Fjage.init(a::MyAgent)
 end
 ```
 """
-MessageBehavior(action) = MessageBehavior(nothing, nothing, nothing, nothing, false, 0, nothing, action, nothing)
-MessageBehavior(action, filt) = MessageBehavior(nothing, filt, nothing, nothing, false, (filt===nothing ? 0 : -100), nothing, action, nothing)
+MessageBehavior(action) = MessageBehavior(action, nothing)
+MessageBehavior(action, filt) = MessageBehavior{_messagetype(filt)}(nothing, filt, nothing, nothing, false, (filt===nothing ? 0 : -100), nothing, action, nothing)
 
-function action(b::MessageBehavior)
-  ch = Channel{Union{Message,Nothing}}(1)
+function MessageBehavior(action, ::Type{T}, filt) where {T<:Message}
+  MessageBehavior{T}(nothing, msg -> msg isa T && _matches(filt, msg), nothing, nothing, false, -100, nothing, action, nothing)
+end
+
+_messagetype(filt) = Message
+_messagetype(::Type{T}) where {T<:Message} = T
+
+function action(b::MessageBehavior{T}) where T
+  ch = Channel{Union{T,Nothing}}(1)
   try
     b.onstart === nothing || _mutex_call(b.onstart, b.agent, b)
     _listen(b.agent, ch, b.filt, b.priority)
@@ -2101,7 +2133,7 @@ Fjage.set(a::MyAgent, ::Val{:X}, value) = (a.x = clamp(value, 0, 10))
 Fjage.get(a::MyAgent, ::Val{:Y}) = a.x + 27
 ```
 """
-ParameterMessageBehavior() = MessageBehavior(nothing, ParameterReq, nothing, nothing, false, -100, nothing, _paramreq_action, nothing)
+ParameterMessageBehavior() = MessageBehavior(_paramreq_action, ParameterReq)
 
 params(a::Agent) = Pair{String,Symbol}[]
 params(a::Agent, ndx) = Pair{String,Symbol}[]
