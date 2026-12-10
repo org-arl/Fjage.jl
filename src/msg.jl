@@ -2,6 +2,10 @@ export Performative, Message, BareMessage, GenericMessage, @message, registermes
 
 # global variables
 const _messageclasses = Dict{String,DataType}()
+const _idrng = Ref{Xoshiro}()
+const _idlock = ReentrantLock()
+
+_newid() = string(@lock _idlock uuid4(_idrng[]))
 
 "An action represented by a message."
 module Performative
@@ -46,7 +50,7 @@ function _message(classname, perf, sdef)
     fields .= esc.(fields)
     extra1 = esc(extra1)
     extra2 = esc(extra2)
-    push!(fields, :(messageID::String = string(uuid4())))
+    push!(fields, :(messageID::String = _newid()))
     push!(fields, :(performative::Symbol = $perf))
     push!(fields, :(sender::Union{AgentID,Nothing} = nothing))
     push!(fields, :(recipient::Union{AgentID,Nothing} = nothing))
@@ -63,7 +67,7 @@ function _message(classname, perf, sdef)
   elseif @capture(sdef, struct T_ fields__ end)
     T = esc(T)
     fields .= esc.(fields)
-    push!(fields, :(messageID::String = string(uuid4())))
+    push!(fields, :(messageID::String = _newid()))
     push!(fields, :(performative::Symbol = $perf))
     push!(fields, :(sender::Union{AgentID,Nothing} = nothing))
     push!(fields, :(recipient::Union{AgentID,Nothing} = nothing))
@@ -110,7 +114,7 @@ end
 
 function clone(original::Message)
   cloned = deepcopy(original)
-  cloned.messageID = string(uuid4())
+  cloned.messageID = _newid()
   return cloned
 end
 
@@ -325,7 +329,7 @@ true
 "Generic message type that can carry arbitrary name-value pairs as data."
 Base.@kwdef mutable struct GenericMessage{T} <: Message
   __data__::Dict{Symbol,Any} = Dict{Symbol,Any}()
-  messageID::String = string(Fjage.uuid4())
+  messageID::String = _newid()
   performative::Symbol = Performative.INFORM
   sender::Union{AgentID,Nothing} = nothing
   recipient::Union{AgentID,Nothing} = nothing
