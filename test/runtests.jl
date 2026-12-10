@@ -308,20 +308,87 @@ try
       @test a[1].z == 14
     end
 
-    @testset "reconnect" begin
+    @testset "parameter (get/set!)" begin
       flush(gw)
-      close(gw.sock[])
-      send(gw, ShellExecReq(recipient=shell, command="1+2"))
-      rsp = receive(gw, 1000)
-      @test rsp === nothing
-      for i ∈ 1:10
-        send(gw, ShellExecReq(recipient=shell, command="1+2"))
-        rsp = receive(gw, 1000)
-        rsp === nothing || break
-        sleep(1.0)
-      end
+      @test get(shell, "language") == "Groovy"
+      @test get(a, "x") == 7
+      @test get(a, :s) == "hi"
+      @test get(a, "z"; index=1) == 14
+      @test get(a) isa Dict{String,Any}
+      @test_throws ParameterUnavailableError get(a, "b")
+      @test_throws FjageTimeoutError get(dummy, "x"; timeout=500)
+      @test set!(a, "x", 8) == 8
+      @test set!(a, "z", 15; index=1) == 15
+      @test get(a, "y") == 15
+      @test_throws ParameterUnavailableError set!(a, "b", 1)
+      @test_throws ArgumentError set!(a, nothing, 1)
+    end
+
+    @testset "receive (message ID filter)" begin
+      flush(gw)
+      req = ShellExecReq(recipient=shell, command="1+2")
+      send(gw, req)
+      @test receive(gw, "no-such-id", 500) === nothing
+      rsp = receive(gw, req.messageID, 1000)
+      @test typeof(rsp) <: Message
+      @test rsp.inReplyTo == req.messageID
+    end
+
+    @testset "file messages" begin
+      flush(gw)
+      filename = joinpath(mktempdir(), "fjage-test.txt")
+      rsp = shell << PutFileReq(filename=filename, contents=Vector{UInt8}("hello"))
+      @test rsp.performative == Performative.AGREE
+      rsp = shell << GetFileReq(filename=filename)
+      @test rsp isa GetFileRsp
+      @test rsp.contents == Vector{UInt8}("hello")
+      @test rsp.directory == false
+      rsp = shell << GetFileReq(filename=filename, offset=1, length=3)
+      @test rsp.contents == Vector{UInt8}("ell")
+      @test rsp.offset == 1
+      rsp = shell << GetFileReq(filename=dirname(filename))
+      @test rsp isa GetFileRsp
+      @test rsp.directory == true
+      @test DeleteFileReq(filename=filename).performative == Performative.REQUEST
+    end
+
+    @testset "slave container" begin
+      @agent struct SlaveTestAgent end
+      c = SlaveContainer("localhost", 5081)
+      sa = SlaveTestAgent()
+      add(c, "julia-agent", sa)
+      start(c)
+      @test agentforservice(sa, "org.arl.fjage.shell.Services.SHELL") == AgentID("shell")
+      @test agentforservice(sa, "org.arl.dummy.Services.DUMMY") === nothing
+      @test AgentID("shell") ∈ agentsforservice(sa, "org.arl.fjage.shell.Services.SHELL")
+      @test agentsforservice(sa, "org.arl.dummy.Services.DUMMY") == AgentID[]
+      @test canlocateagent(c, "shell") == true
+      @test canlocateagent(c, "org.arl.dummy.NoSuchAgent") == false
+      @test "shell" ∈ first.(ps(c))
+      @test "julia-agent" ∈ first.(ps(c))
+      @test_throws ArgumentError add(c, "shell", SlaveTestAgent())
+      @test AgentID("julia-agent") ∈ agents(gw)
+      @test containsagent(gw, "julia-agent") == true
+      @test canlocateagent(c, name(gw)) == true
+      rsp = request(sa, ShellExecReq(recipient=AgentID("shell"), command="1+2"), 5000)
       @test typeof(rsp) <: Message
       @test rsp.performative == Performative.AGREE
+      # Java and Julia containers stamp messages on the same time base
+      @test abs(rsp.sentAt - currenttimemillis(sa)) < 60000
+      shutdown(c)
+      @test agentforservice(c, "org.arl.fjage.shell.Services.SHELL", sa) === nothing
+      @test ps(c) == []
+    end
+
+    @testset "reconnect" begin
+      flush(gw)
+      close(gw.link.sock)
+      # a message sent while the connection is down is queued, and sent after reconnecting
+      @test send(gw, ShellExecReq(recipient=shell, command="1+2")) == true
+      rsp = receive(gw, 10000)
+      @test typeof(rsp) <: Message
+      @test rsp.performative == Performative.AGREE
+      @test containsagent(gw, "shell") == true
     end
 
     # issue #21
@@ -356,6 +423,14 @@ try
 
     close(gw)
 
+    @testset "closed gateway" begin
+      @test close(gw) === nothing
+      @test send(gw, ShellExecReq(recipient=shell, command="1+2")) == false
+      @test_throws GatewayClosedError receive(gw)
+      @test_throws GatewayClosedError request(shell, ShellExecReq(command="1+2"))
+      @test_throws GatewayClosedError agentforservice(gw, "org.arl.fjage.shell.Services.SHELL")
+    end
+
   end
 
 finally
@@ -365,6 +440,7 @@ finally
 end
 
 include("container_tests.jl")
+include("link_tests.jl")
 
 @testset "CoroutineBehavior" begin
 
@@ -382,7 +458,7 @@ include("container_tests.jl")
     cond = Threads.Condition()
     b = CoroutineBehavior() do a, b
       for i in eachindex(t)
-        t[i] = currenttimemillis(a)
+        t[i] = Fjage.nanotime(a) ÷ 1_000_000
         delay(b, dt)
       end
       lock(() -> notify(cond), cond)
@@ -413,10 +489,10 @@ include("container_tests.jl")
   @testset "lock" begin
     # test that CoroutineBehaviors lock the agent while they are running
     dt = 1000
-    t0 = currenttimemillis(a)
+    t0 = Fjage.nanotime(a) ÷ 1_000_000
     t1 = -1
     add(a, CoroutineBehavior((a,b) -> sleep(dt*1e-3)))
-    add(a, OneShotBehavior((a,b) -> t1 = currenttimemillis(a)))
+    add(a, OneShotBehavior((a,b) -> t1 = Fjage.nanotime(a) ÷ 1_000_000))
     sleep(0.5 + dt*1e-3)
     @test t1 - t0 > dt
   end
@@ -544,7 +620,8 @@ end
   end
   # on its own thread, so a gateway that spins instead of stopping fails the test rather than hanging it
   gw = fetch(Threads.@spawn Gateway("127.0.0.1", port; reconnect=false))
-  @test timedwait(() -> !isopen(gw.sock[]), 5.0) === :ok
+  @test timedwait(() -> !isopen(gw.link.sock), 5.0) === :ok
+  @test_throws GatewayClosedError receive(gw)
   close(server)
 end
 

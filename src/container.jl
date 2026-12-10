@@ -17,8 +17,8 @@ abstract type Behavior end
 
 name(::Nothing) = "-"
 platform(::Nothing) = nothing
-currenttimemillis(::Nothing) = Dates.value(now())
-nanotime(::Nothing) = Dates.value(now()) * 1000000
+currenttimemillis(::Nothing) = round(Int64, time() * 1000)
+nanotime(::Nothing) = Int64(time_ns())
 delay(::Nothing, millis) = sleep(millis/1000)
 
 """
@@ -53,16 +53,20 @@ end
 """
     currenttimemillis(platform::Platform)
 
-Get current time in milliseconds for the platform.
+Get current time for the platform, in milliseconds since the Unix epoch (UTC). This
+is the same time base as `currentTimeMillis()` in Java. Use it for timestamps, and
+use `nanotime()` to measure elapsed time.
 """
-currenttimemillis(::RealTimePlatform) = Dates.value(now())
+currenttimemillis(::RealTimePlatform) = round(Int64, time() * 1000)
 
 """
     nanotime(platform::Platform)
 
-Get current time in nanoseconds for the platform.
+Get the time in nanoseconds from an arbitrary origin, on a clock that is not affected
+by changes to the system time. This is the equivalent of `nanoTime()` in Java. Use it
+only to measure elapsed time.
 """
-nanotime(::RealTimePlatform) = Dates.value(now()) * 1000000
+nanotime(::RealTimePlatform) = Int64(time_ns())
 
 """
     delay(platform::Platform, millis)
@@ -165,6 +169,8 @@ struct StandaloneContainer{T <: Platform} <: Container
   services::Dict{String,Set{AgentID}}
   running::Base.RefValue{Bool}
   initing::Base.RefValue{Bool}
+  timeout::Base.RefValue{Int}
+  directory_timeout::Base.RefValue{Int}
 end
 
 "Slave container."
@@ -176,45 +182,65 @@ struct SlaveContainer{T <: Platform} <: Container
   services::Dict{String,Set{AgentID}}
   running::Base.RefValue{Bool}
   initing::Base.RefValue{Bool}
-  sock::Base.RefValue{TCPSocket}
-  pending::Dict{String,Channel}
-  host::String
-  port::Int
-  reconnect::Base.RefValue{Bool}
+  link::Link
   ownsplatform::Bool
+  timeout::Base.RefValue{Int}
+  directory_timeout::Base.RefValue{Int}
 end
 
 """
-    Container()
-    Container(platform::Platform)
-    Container(platform::Platform, name)
+    Container(; timeout, directory_timeout)
+    Container(platform::Platform; timeout, directory_timeout)
+    Container(platform::Platform, name; timeout, directory_timeout)
 
 Create a standalone container running on a real-time platform (if unspecified).
 If a name is not specified, a unique name is randomly generated.
+
+`timeout` is the default timeout in milliseconds for requests and parameter access
+by agents in the container. `directory_timeout` is the default timeout for directory
+queries, which has no effect in a standalone container as its queries are answered
+locally. They default to the values set by `default_timeout()` and
+`default_directory_timeout()`.
 """
-function Container(p=RealTimePlatform(), name=string(uuid4()))
+function Container(p=RealTimePlatform(), name=string(uuid4()); timeout=Fjage.timeout[],
+    directory_timeout=Fjage.directory_timeout[]
+)
   c = StandaloneContainer(Ref(name), p, Dict{String,Agent}(), Dict{AgentID,Set{Agent}}(),
-    Dict{String,Set{AgentID}}(), Ref(false), Ref(false))
+    Dict{String,Set{AgentID}}(), Ref(false), Ref(false), Ref{Int}(timeout), Ref{Int}(directory_timeout))
   add(p, c)
   c
 end
 
 """
-    SlaveContainer(host, port)
-    SlaveContainer(host, port, name)
-    SlaveContainer(platform::Platform, host, port)
-    SlaveContainer(platform::Platform, host, port, name)
+    SlaveContainer(host, port; reconnect=true, ownsplatform=false, timeout, directory_timeout)
+    SlaveContainer(host, port, name; ...)
+    SlaveContainer(platform::Platform, host, port; ...)
+    SlaveContainer(platform::Platform, host, port, name; ...)
 
 Create a slave container running on a real-time platform (if unspecified),
 optionally with a specified name. If a name is not specified, a unique name
 is randomly generated.
-"""
-SlaveContainer(host, port; reconnect=true, ownsplatform=false) = SlaveContainer(RealTimePlatform(), host, port; reconnect, ownsplatform)
-SlaveContainer(host, port, name; reconnect=true, ownsplatform=false) = SlaveContainer(RealTimePlatform(), host, port, name; reconnect, ownsplatform)
 
-function SlaveContainer(p::Platform, host, port, name=string(uuid4()); reconnect=true, ownsplatform=false)
+The container connects to the master container when it is started, and `start()`
+throws a `ConnectionFailedError` if that single attempt fails. If `reconnect` is
+`true`, the container reconnects automatically when an established connection is
+lost. While it is reconnecting, messages for remote agents are queued, and queries
+to the master container keep waiting until their timeout.
+
+`timeout` is the default timeout in milliseconds for requests and parameter access
+by agents in the container, and `directory_timeout` is the default timeout for
+queries to the master container, such as `agentforservice()`. They default to the
+values set by `default_timeout()` and `default_directory_timeout()`.
+"""
+SlaveContainer(host, port; kwargs...) = SlaveContainer(RealTimePlatform(), host, port; kwargs...)
+SlaveContainer(host, port, name; kwargs...) = SlaveContainer(RealTimePlatform(), host, port, name; kwargs...)
+
+function SlaveContainer(p::Platform, host, port, name=string(uuid4()); reconnect=true, ownsplatform=false,
+    timeout=Fjage.timeout[], directory_timeout=Fjage.directory_timeout[]
+)
   c = SlaveContainer(Ref(name), p, Dict{String,Agent}(), Dict{AgentID,Set{Agent}}(),
-    Dict{String,Set{AgentID}}(), Ref(false), Ref(false), Ref(TCPSocket()), Dict{String,Channel}(), host, port, Ref(reconnect), ownsplatform)
+    Dict{String,Set{AgentID}}(), Ref(false), Ref(false), Link(host, port, reconnect), ownsplatform,
+    Ref{Int}(timeout), Ref{Int}(directory_timeout))
   add(p, c)
   c
 end
@@ -236,6 +262,25 @@ name!(c::Container, s::AbstractString) = (c.name[] = s)
 function Base.show(io::IO, c::Container)
   print(io, typeof(c), "[name=\"", name(c), "\", running=", c.running[], ", agents=", length(c.agents), "]")
 end
+
+"""
+    default_timeout(container::Container, millis)
+
+Set the default timeout for requests and parameter access by agents in the container.
+"""
+default_timeout(c::Container, millis) = (c.timeout[] = millis)
+
+"""
+    default_directory_timeout(container::Container, millis)
+
+Set the default timeout for directory queries made to the master container by a
+slave container. It has no effect in a standalone container.
+"""
+default_directory_timeout(c::Container, millis) = (c.directory_timeout[] = millis)
+
+_timeout(c::Container) = c.timeout[]
+_directory_timeout(c::Container) = c.directory_timeout[]
+_directory_timeout(::Nothing) = directory_timeout[]
 
 """
     platform(container::Container)
@@ -304,20 +349,23 @@ containsagent(c::Container, aid::AgentID) = name(aid) ∈ keys(c.agents)
 containsagent(c::Container, name::AbstractString) = name ∈ keys(c.agents)
 
 """
-    canlocateagent(container::Container, aid::AgentID)
-    canlocateagent(container::Container, name::AbstractString)
+    canlocateagent(container::Container, aid::AgentID[, timeout])
+    canlocateagent(container::Container, name::AbstractString[, timeout])
 
 Check if an agent is running in the container, or in any of the remote containers.
-"""
-canlocateagent(c::StandaloneContainer, a) = containsagent(c, a)
 
-function canlocateagent(c::SlaveContainer, aid)
+A slave container asks the master container for the agents in all containers and
+gateways connected to it, and throws `FjageTimeoutError` if it does not respond within
+`timeout` milliseconds. A slave container that is not running only knows its own
+agents.
+"""
+canlocateagent(c::StandaloneContainer, a, timeout=nothing) = containsagent(c, a)
+
+function canlocateagent(c::SlaveContainer, aid, timeout=c.directory_timeout[])
   c.running[] || return false
   containsagent(c, aid) && return true
-  rq = Dict("action" => "containsAgent", "agentID" => aid)
-  rsp = _ask(c, rq)
-  haskey(rsp, "answer") && return rsp["answer"]::Bool
-  false
+  rsp = _ask(c.link, JsonObject("action" => "agents"), timeout)
+  rsp !== nothing && (aid isa AgentID ? name(aid) : aid) ∈ get(rsp, "agentIDs", ())
 end
 
 """
@@ -351,6 +399,7 @@ Run an agent in a container. If the name is not specified, a unique name is rand
 generated.
 """
 function add(c::Container, name::AbstractString, a::Agent)
+  startswith(name, "gateway-") && throw(ArgumentError("Agent names starting with gateway- are reserved"))
   canlocateagent(c, name) && throw(ArgumentError("Duplicate agent name"))
   a._container = c
   a._aid = AgentID(name)
@@ -425,13 +474,12 @@ function start(c::SlaveContainer)
     return c
   end
   @debug "Starting SlaveContainer..."
-  @debug "SlaveContainer connecting to $(c.host):$(c.port)..."
-  c.sock[] = connect(c.host, c.port)
+  @debug "SlaveContainer connecting to $(c.link.host):$(c.link.port)..."
+  _open(c.link)
   @debug "SlaveContainer connected"
   c.running[] = true
   c.initing[] = true
   foreach(kv -> init(kv[2]), c.agents)
-  _update_watch(c)
   @debug "SlaveContainer is running"
   # behaviors to be started and c.initing[] reset on _alive()
   @async _run(c)
@@ -468,14 +516,8 @@ function shutdown(c::SlaveContainer)
   empty!(c.agents)
   empty!(c.topics)
   empty!(c.services)
-  c.reconnect[] = false
   c.running[] = false
-  try
-    println(c.sock[], "{\"alive\": false}")
-  catch ex
-    # ignore
-  end
-  close(c.sock[])
+  _shut(c.link, nothing)
   @debug "Stopped SlaveContainer"
   if c.ownsplatform
     shutdown(platform(c))
@@ -573,37 +615,43 @@ function deregister(c::Container, aid::AgentID, svc::AbstractString)
 end
 
 """
-    agentforservice(c::Container, svc::AbstractString, owner::Agent)
+    agentforservice(c::Container, svc::AbstractString, owner::Agent[, timeout])
 
 Lookup any agent providing the service `svc`, and return an `AgentID` owned
 by `owner`. Returns `nothing` if no agent providing specified service found.
+
+A slave container asks the master container, and throws `FjageTimeoutError` if it
+does not respond within `timeout` milliseconds. A slave container that is not
+running returns `nothing`.
 """
-function agentforservice(c::StandaloneContainer, svc::AbstractString, owner::Agent)
+function agentforservice(c::StandaloneContainer, svc::AbstractString, owner::Agent, timeout=nothing)
   svc ∈ keys(c.services) || return nothing
   AgentID(name(first(c.services[svc])), false, owner)
 end
 
 """
-    agentsforservice(c::Container, svc::AbstractString, owner::Agent)
+    agentsforservice(c::Container, svc::AbstractString, owner::Agent[, timeout])
 
 Lookup all agents providing the service `svc`, and return list of `AgentID` owned
 by `owner`. Returns an empty list if no agent providing specified service found.
+
+A slave container asks the master container, and throws `FjageTimeoutError` if it
+does not respond within `timeout` milliseconds. A slave container that is not
+running returns an empty list.
 """
-function agentsforservice(c::StandaloneContainer, svc::AbstractString, owner::Agent)
+function agentsforservice(c::StandaloneContainer, svc::AbstractString, owner::Agent, timeout=nothing)
   svc ∈ keys(c.services) || return AgentID[]
   [AgentID(name(s), false, owner) for s ∈ c.services[svc]]
 end
 
-function agentforservice(c::SlaveContainer, svc::AbstractString, owner::Agent)
-  rq = Dict("action" => "agentForService", "service" => svc)
-  rsp = _ask(c, rq)
-  haskey(rsp, "agentID") ? AgentID(rsp["agentID"], false, owner) : nothing
+function agentforservice(c::SlaveContainer, svc::AbstractString, owner::Agent, timeout=c.directory_timeout[])
+  rsp = _ask(c.link, JsonObject("action" => "agentForService", "service" => svc), timeout)
+  rsp !== nothing && haskey(rsp, "agentID") ? AgentID(rsp["agentID"], false, owner) : nothing
 end
 
-function agentsforservice(c::SlaveContainer, svc::AbstractString, owner::Agent)
-  rq = Dict("action" => "agentsForService", "service" => svc)
-  rsp = _ask(c, rq)
-  [AgentID(a, false, owner) for a in rsp["agentIDs"]]
+function agentsforservice(c::SlaveContainer, svc::AbstractString, owner::Agent, timeout=c.directory_timeout[])
+  rsp = _ask(c.link, JsonObject("action" => "agentsForService", "service" => svc), timeout)
+  rsp !== nothing && haskey(rsp, "agentIDs") ? [AgentID(a, false, owner) for a ∈ rsp["agentIDs"]] : AgentID[]
 end
 
 """
@@ -616,21 +664,26 @@ send(c::Container, msg) = _deliver(c, msg, true)
 send(c::Container, msg, relay) = _deliver(c, msg, relay)
 
 """
-    ps(c::Container)
+    ps(c::Container[, timeout])
 
 Get a list of agents running in a container. The list contains tuples of agent
 name and agent type. The agent type may be an empty string for agents running in
 remote containers, if the containers do not support type query.
-"""
-ps(c::StandaloneContainer) = collect((kv[1], string(typeof(kv[2]))) for kv ∈ c.agents)
 
-function ps(c::SlaveContainer)
-  rq = Dict("action" => "agents")
-  rsp = _ask(c, rq)
-  if "agentTypes" ∈ keys(rsp) && length(rsp["agentIDs"]) == length(rsp["agentTypes"])
-    return collect(zip(rsp["agentIDs"], rsp["agentTypes"]))
-  end
-  [(a, "") for a in rsp["agentIDs"]]
+A slave container asks the master container, and throws `FjageTimeoutError` if it
+does not respond within `timeout` milliseconds. A slave container that is not
+running lists only its own agents.
+"""
+ps(c::StandaloneContainer, timeout=nothing) = _agents_types(c)
+
+function ps(c::SlaveContainer, timeout=c.directory_timeout[])
+  rsp = _ask(c.link, JsonObject("action" => "agents"), timeout)
+  rsp === nothing && return _agents_types(c)
+  ids = get(rsp, "agentIDs", nothing)
+  ids === nothing && return Tuple{String,String}[]
+  types = get(rsp, "agentTypes", nothing)
+  types !== nothing && length(types) == length(ids) && return collect(zip(ids, types))
+  [(a, "") for a ∈ ids]
 end
 
 function _deliver(c::StandaloneContainer, msg::Message)
@@ -654,7 +707,7 @@ function _deliver(::Nothing, msg::Message)
 end
 
 _agents(c::SlaveContainer) = collect(keys(c.agents))
-_agents_types(c::SlaveContainer) = [(k, string(typeof(v))) for (k, v) ∈ c.agents]
+_agents_types(c::Container) = [(k, string(typeof(v))) for (k, v) ∈ c.agents]
 _services(c::SlaveContainer) = collect(keys(c.services))
 
 _islocal(c::Container, t::AgentID) = any(keys(c.agents)) do k
@@ -703,13 +756,7 @@ function _deliver(c::SlaveContainer, msg::Message, relay::Bool)
         "data" => data
       )
     ))
-    try
-      println(c.sock[], json)
-      return true
-    catch ex
-      @debug "Message $(msg) delivery failed: $(ex)"
-      return false
-    end
+    return _transmit(c.link, json)
   end
   # undeliverable
   if !istopic(msg.recipient)
@@ -752,13 +799,14 @@ end
 
 reconnect(c::StandaloneContainer, ex) = false
 function reconnect(c::SlaveContainer, ex)
-  c.reconnect[] || return false
-  isopen(c.sock[]) && return false
-  ex isa IOError || return false
+  c.link.reconnect || return false
+  isopen(c.link.sock) && return false
+  ex isa Base.IOError || return false
   @warn "Connection lost..."
-  close(c.sock[])
   true
 end
+
+_timeout(a::Agent) = _timeout(container(a))
 
 ### agent
 
@@ -1090,21 +1138,33 @@ Deregister agent from providing a specied service.
 deregister(a::Agent, svc::AbstractString) = deregister(container(a), AgentID(a), svc)
 
 """
-    agentforservice(a::Agent, svc::AbstractString)
+    agentforservice(a::Agent, svc::AbstractString[, timeout])
 
 Find an agent providing a specified service. Returns an owned `AgentID` for the
 service provider, if one is found, `nothing` otherwise.
+
+In a slave container, the master container is asked, and `FjageTimeoutError` is
+thrown if it does not respond within `timeout` milliseconds. The timeout defaults
+to the container's default timeout for directory queries.
 """
-agentforservice(a::Agent, svc::AbstractString) = agentforservice(container(a), svc, a)
+function agentforservice(a::Agent, svc::AbstractString, timeout=_directory_timeout(container(a)))
+  agentforservice(container(a), svc, a, timeout)
+end
 
 """
-    agentsforservice(a::Agent, svc::AbstractString)
+    agentsforservice(a::Agent, svc::AbstractString[, timeout])
 
 Get a list of agents providing a specified service. Returns a list of owned
 `AgentID` for the service providers. The list may be empty if no service providers
 are found.
+
+In a slave container, the master container is asked, and `FjageTimeoutError` is
+thrown if it does not respond within `timeout` milliseconds. The timeout defaults
+to the container's default timeout for directory queries.
 """
-agentsforservice(a::Agent, svc::AbstractString) = agentsforservice(container(a), svc, a)
+function agentsforservice(a::Agent, svc::AbstractString, timeout=_directory_timeout(container(a)))
+  agentsforservice(container(a), svc, a, timeout)
+end
 
 """
     store(a::Agent)
@@ -1154,8 +1214,9 @@ gets the message. Only one of the active `receive()` calls will receive the mess
 Returns a message or `nothing`.
 
 If a filter `filt` is specified, only messages matching the filter trigger
-this behavior. A filter may be a message class or a function that takes the
-message as an argument and returns `true` to accept, `false` to reject.
+this behavior. A filter may be a message class, a message (to match its responses),
+a message ID string (to match responses to that message), or a function that takes
+the message as an argument and returns `true` to accept, `false` to reject.
 
 Lower priority numbers indicate a higher priority.
 """
@@ -1197,12 +1258,16 @@ receive(a::Agent, timeout::Int=0) = receive(a, nothing, timeout)
     request(a::Agent, msg::Message, timeout::Int)
 
 Send a request and wait for a response. If a timeout is specified, the call blocks
-for at most `timeout` milliseconds. If no timeout is specified, a system default
-is used. Returns the response message or `nothing` if no response received.
+for at most `timeout` milliseconds, and a negative timeout blocks until a response
+arrives. If no timeout is specified, the default timeout of the agent's container is
+used. Returns the response message or `nothing` if no response received.
 """
-function request(a::Agent, msg::Message, timeout::Int=timeout[])
-  timeout == 0 && throw(ArgumentError("request must use a non-zero timeout"))
+function request(a::Agent, msg::Message, timeout::Int=_timeout(a))
   (container(a) === nothing || !isrunning(container(a))) && return nothing
+  if timeout == 0
+    send(a, msg)
+    return receive(a, msg, 0)
+  end
   ch = Channel{Union{Message,Nothing}}(1)
   _listen(a, ch, msg, -100)
   send(a, msg)
@@ -1757,7 +1822,9 @@ end
 """
     TickerBehavior(action, millis)
 
-Create a behavior that runs periodically every `millis` milliseconds.
+Create a behavior that runs periodically every `millis` milliseconds. The ticks
+keep to a fixed schedule, so the time taken by the action does not delay later
+ticks. If the action takes longer than the period, the missed ticks are skipped.
 The `action(a::Agent, b::Behavior)` function is called when the
 behavior runs. The `onstart` and `onend` fields in the behavior may be set
 to functions that are called when the behavior is initialized and terminates.
@@ -1789,15 +1856,19 @@ tickcount(b::TickerBehavior) = b.ticks
 function action(b::TickerBehavior)
   try
     b.onstart === nothing || _mutex_call(b.onstart, b.agent, b)
+    due = nanotime(b.agent) + b.millis * 1_000_000
     while !b.done
-      block(b, b.millis)
+      block(b, max(cld(due - nanotime(b.agent), 1_000_000), 0))
       _wait_for_restart(b)
       b.ticks += 1
+      t = nanotime(b.agent)
       try
         b.done || b.action === nothing || _mutex_call(b.action, b.agent, b)
       catch ex
         reconnect(container(b.agent), ex) || logerror(b.agent)
       end
+      due += b.millis * 1_000_000
+      due < t && (due = t + b.millis * 1_000_000)
     end
     b.onend === nothing || _mutex_call(b.onend, b.agent, b)
   catch ex
@@ -2009,7 +2080,7 @@ using Fjage
   x::Int = 2
 end
 
-Fjage.param(a::MyAgent) = [
+Fjage.params(a::MyAgent) = [
   "MyAgent.param1" => :param1,    # backed by a.param1
   "MyAgent.param2" => :param2,    # backed by a.param2, but readonly
   "MyAgent.X" => :X,              # backed by getter and setter
@@ -2147,35 +2218,20 @@ function _paramreq_action(a::Agent, b::MessageBehavior, msg::ParameterReq)
   for (q, p, v) ∈ req
     try
       if v === nothing   # get
-        if ndx < 0
-          x, isro = _get(a, p)
-          push!(rsp, q => x)
-          isro && push!(ro, q)
-        else
-          x, isro = _get(a, p, ndx)
-          push!(rsp, q => x)
-          isro && push!(ro, q)
-        end
+        x, isro = ndx < 0 ? _get(a, p) : _get(a, p, ndx)
+        x === missing && continue
+        push!(rsp, q => x)
+        isro && push!(ro, q)
       else # set
-        if ndx < 0
-          isro = false
-          x = _set(a, p, v)
-          if x === missing || x === nothing
-            x, isro = _get(a, p)
-          end
-          push!(rsp, q => x)
-          isro && push!(ro, q)
-          onparamchange(a, b, q, ndx, x)
-        else
-          isro = false
-          x = _set(a, p, ndx, v)
-          if x === missing || x === nothing
-            x, isro = _get(a, p, ndx)
-          end
-          push!(rsp, q => x)
-          isro && push!(ro, q)
-          onparamchange(a, b, q, ndx, x)
+        isro = false
+        x = ndx < 0 ? _set(a, p, v) : _set(a, p, ndx, v)
+        if x === missing || x === nothing
+          x, isro = ndx < 0 ? _get(a, p) : _get(a, p, ndx)
         end
+        x === missing && continue
+        push!(rsp, q => x)
+        isro && push!(ro, q)
+        onparamchange(a, b, q, ndx, x)
       end
     catch ex
       reconnect(container(a), ex) || logerror(a)

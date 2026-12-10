@@ -14,7 +14,8 @@ makedocs(
       "container.md",
       "aid.md",
       "msg.md",
-      "const.md"
+      "const.md",
+      "errors.md"
     ]
   ]
 )

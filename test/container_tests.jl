@@ -75,10 +75,26 @@ end
   @test agentforservice(a, "org.arl.fjage.test.Services.CT") == AgentID("cta")
   @test AgentID("cta") ∈ agentsforservice(a, "org.arl.fjage.test.Services.CT")
   @test agentforservice(a, "org.arl.fjage.test.Services.DUMMY") === nothing
+  @test agentforservice(a, "org.arl.fjage.test.Services.CT", 1000) == AgentID("cta")
+  @test AgentID("cta") ∈ agentsforservice(a, "org.arl.fjage.test.Services.CT", 1000)
+  @test canlocateagent(c, "cta", 1000)
+  @test ps(c) == [("cta", string(CTAgent))]
+  @test ps(c, 1000) == ps(c)
+  @test_throws ArgumentError add(c, "gateway-cta", CTAgent())
   kill(c, "cta")
   @test !containsagent(c, AgentID("cta"))
   shutdown(c)
   @test !isrunning(c)
+end
+
+@testset "clocks" begin
+  p = RealTimePlatform()
+  @test abs(currenttimemillis(p) - time() * 1000) < 1000
+  @test currenttimemillis(p) isa Int64
+  @test Fjage.nanotime(p) isa Int64
+  t0 = Fjage.nanotime(p)
+  sleep(0.1)
+  @test 50_000_000 < Fjage.nanotime(p) - t0 < 2_000_000_000
 end
 
 @testset "OneShotBehavior" begin
@@ -168,6 +184,30 @@ end
   @test waitfor(() -> tickcount(b) ≥ 5)
   stop(b)
   @test waitfor(() -> done(b) && !(b in a._behaviors))
+  # ticks keep to a fixed schedule, whatever time the action takes
+  ticks = Int64[]
+  b = TickerBehavior(100) do a, b
+    push!(ticks, Fjage.nanotime(a))
+    sleep(0.06)
+  end
+  t0 = Fjage.nanotime(a)
+  add(a, b)
+  @test waitfor(() -> length(ticks) ≥ 6)
+  stop(b)
+  elapsed = (ticks[1:6] .- t0) ./ 1e6
+  @test all(abs.(elapsed .- 100 .* (1:6)) .< 60)
+  # a tick that is more than a period late is not followed by a burst of ticks
+  ticks = Int64[]
+  b = TickerBehavior(50) do a, b
+    push!(ticks, Fjage.nanotime(a))
+    length(ticks) == 1 && sleep(0.3)
+  end
+  add(a, b)
+  @test waitfor(() -> length(ticks) ≥ 4)
+  stop(b)
+  gaps = diff(ticks[1:4]) ./ 1e6
+  @test gaps[1] ≥ 300
+  @test all(gaps[2:3] .> 25)
   shutdown(c)
 end
 
@@ -288,6 +328,68 @@ end
   rsp = request(echo, req, 5000)
   @test rsp !== nothing
   @test rsp.performative == Performative.NOT_UNDERSTOOD
+  # messages are stamped with the time in milliseconds since the Unix epoch
+  @test abs(rsp.sentAt - time() * 1000) < 5000
+  # a zero timeout sends the request, and returns without waiting
+  req = CTReq()
+  req.recipient = AgentID("ctecho")
+  @test request(a1, req, 0) === nothing
+  # a message ID is a filter for responses to that message
+  req = CTReq()
+  req.recipient = AgentID("ctecho")
+  send(a1, req)
+  rsp = receive(a1, req.messageID, 5000)
+  @test rsp isa CTMsg
+  @test rsp.inReplyTo == req.messageID
+  shutdown(c)
+end
+
+@testset "default timeouts" begin
+  c = Container(; timeout=300)
+  start(c)
+  a = CTAgent()
+  add(c, "cta", a)
+  req = CTReq()
+  req.recipient = AgentID("nobody")
+  t = @elapsed @test request(a, req) === nothing
+  @test 0.25 < t < 0.9
+  t = @elapsed @test (agent(a, "nobody") << CTReq()) === nothing
+  @test 0.25 < t < 0.9
+  t = @elapsed @test_throws FjageTimeoutError get(agent(a, "nobody"), "x")
+  @test 0.25 < t < 0.9
+  Fjage.default_timeout(c, 100)
+  t = @elapsed @test request(a, CTReq(recipient=AgentID("nobody"))) === nothing
+  @test t < 0.25
+  shutdown(c)
+end
+
+@agent struct CTParamAgent
+  x::Int = 1
+  y::Int = 2
+end
+
+Fjage.params(a::CTParamAgent) = ["ct.Params.x" => :x, "ct.Params.y" => :y, "ct.Params.broken" => :broken]
+Fjage.isreadonly(a::CTParamAgent, ::Val{:y}) = true
+
+@testset "agent parameters" begin
+  c = Container()
+  start(c)
+  a = CTAgent()
+  add(c, "cta", a)
+  add(c, "ctparam", CTParamAgent())
+  p = agent(a, "ctparam")
+  @test get(p, "x") == 1
+  @test get(p, "ct.Params.x") == 1
+  @test set!(p, "x", 5) == 5
+  @test get(p, "x") == 5
+  @test get(p, "y") == 2
+  @test get(p)["ct.Params.x"] == 5
+  @test p.x == 5
+  @test_throws ParameterUnavailableError get(p, "nosuch")
+  @test_throws ParameterUnavailableError get(p, "broken")
+  @test_throws ParameterUnavailableError set!(p, "nosuch", 1)
+  @test p.nosuch === nothing
+  @test_throws ArgumentError set!(p, nothing, 1)
   shutdown(c)
 end
 

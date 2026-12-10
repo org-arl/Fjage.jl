@@ -2,9 +2,8 @@
 # (mix of topic broadcasts and directed messages to random peers) and keeps an
 # exact ledger of everything it sent and received, keyed by (sender, stream, seq).
 
-# Unix-epoch wall-clock ms: Java's System.currentTimeMillis() uses the Unix epoch
-# while Fjage.currenttimemillis uses the Dates epoch (year 0), so cross-language
-# latency must be computed on this clock.
+# Unix-epoch wall-clock ms, the clock of Java's System.currentTimeMillis(), so that
+# cross-language latency is computed on one clock.
 unixms() = round(Int64, 1000 * time())
 
 @agent struct StressAgent

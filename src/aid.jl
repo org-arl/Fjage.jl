@@ -57,16 +57,29 @@ end
 Send a request via the gateway to the specified agent, and wait for a response. The response is returned.
 The agentID (`aid`) specified must be an "owned" agentID obtained from the `agent(gw, name)` function
 or returned by the `agentforservice(gw, service)` function. The timeout is specified in milliseconds,
-and defaults to 1 second if unspecified.
+and defaults to the default timeout of the owner (1 second unless configured).
 """
-function request(aid::AgentID, msg, timeout=timeout[])
-  send(aid, msg)
-  receive(aid.owner, msg, timeout)
+function request(aid::AgentID, msg, timeout=_timeout(aid.owner))
+  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+  msg.recipient = aid
+  request(aid.owner, msg, timeout)
+end
+
+_timeout(::Nothing) = timeout[]
+
+# response to a request made while displaying an agentID, or nothing if there is none
+function _peek(aid::AgentID, req)
+  try
+    aid << req
+  catch ex
+    ex isa FjageError || rethrow()
+    nothing
+  end
 end
 
 function Base.show(io::IO, ::MIME"text/plain", aid::AgentID)
   if aid.owner !== nothing
-    rsp = aid << ParameterReq()
+    rsp = _peek(aid, ParameterReq())
     if rsp !== nothing
       println(io, rsp)
       return
@@ -88,32 +101,100 @@ Send a request via the gateway to the specified agent, and wait for a response.
 """
 Base.:<<(aid::AgentID, msg) = request(aid, msg)
 
+"""
+    get(aid[, param]; index=-1, timeout)
+
+Get the value of parameter `param` from the agent. If `param` is not specified (or is
+`nothing`), a dictionary of all parameters reported by the agent is returned. The
+`index` is passed to the agent unchanged for indexed parameters. The timeout is in
+milliseconds, and defaults to the default timeout of the owner of the agentID.
+
+Returns `nothing` only if the agent reports the parameter with no value. Throws
+`ParameterUnavailableError` if the agent's response does not contain the parameter,
+`FjageTimeoutError` if the agent does not respond in time, and `ProtocolError` if the
+response is not a `ParameterRsp`.
+
+# Examples
+
+```julia-repl
+julia> shell = agentforservice(gw, "org.arl.fjage.shell.Services.SHELL");
+julia> get(shell, "language")
+"Groovy"
+```
+"""
+function Base.get(aid::AgentID, param=nothing; index=-1, timeout=_timeout(getfield(aid, :owner)))
+  if param === nothing
+    rsp = _paramrequest(aid, ParameterReq(; index), timeout)
+    return _paramvalues(rsp)
+  end
+  rsp = _paramrequest(aid, ParameterReq(; param=string(param), index), timeout)
+  _paramvalue(rsp, string(param))
+end
+
+"""
+    set!(aid, param, value; index=-1, timeout)
+
+Set parameter `param` of the agent to `value`, and return the value reported by the
+agent. The reported value may differ from the requested one, for example if the agent
+adjusts it. The `index` and `timeout` are as in `get(aid, param)`.
+
+Throws `ParameterUnavailableError` if the agent's response does not contain the
+parameter, `FjageTimeoutError` if the agent does not respond in time, and
+`ProtocolError` if the response is not a `ParameterRsp`.
+"""
+function set!(aid::AgentID, param, value; index=-1, timeout=_timeout(getfield(aid, :owner)))
+  param === nothing && throw(ArgumentError("parameter name must be specified"))
+  rsp = _paramrequest(aid, ParameterReq(; param=string(param), value, index), timeout)
+  _paramvalue(rsp, string(param))
+end
+
+function _paramrequest(aid::AgentID, req, timeout)
+  rsp = request(aid, req, timeout)
+  rsp === nothing && throw(FjageTimeoutError("no response from $(getfield(aid, :name))"))
+  rsp isa ParameterRsp || throw(ProtocolError("expected ParameterRsp, got $(classname(rsp))"))
+  rsp
+end
+
+function _paramvalue(rsp, param)
+  v = _lookup(rsp, param)
+  v === nothing && throw(ParameterUnavailableError("parameter $param is unavailable"))
+  something(v)
+end
+
+function _paramvalues(rsp)
+  vals = Dict{String,Any}()
+  rsp.param === nothing || (vals[rsp.param] = rsp.value)
+  rsp.values === nothing || merge!(vals, rsp.values)
+  vals
+end
+
 # add notation AgentID.property
 
 function Base.getproperty(aid::AgentID, p::Symbol; ndx=-1)
   hasfield(AgentID, p) && return getfield(aid, p)
   getfield(aid, :owner) === nothing && return nothing
-  rsp = aid << ParameterReq(param=string(p), index=ndx)
-  rsp === nothing && return nothing
-  rsp.value
+  try
+    get(aid, p; index=ndx)
+  catch ex
+    ex isa FjageError || rethrow()
+    nothing
+  end
 end
 
 function Base.setproperty!(aid::AgentID, p::Symbol, value; ndx=-1)
-  if hasfield(AgentID, p)
-    setfield!(aid, p, v)
-    return
-  end
+  hasfield(AgentID, p) && return setfield!(aid, p, value)
   name = getfield(aid, :name)
   if getfield(aid, :owner) === nothing
     @warn "Unable to set $(name).$(p): unowned agent"
     return
   end
-  rsp = aid << ParameterReq(param=string(p), value=value, index=ndx)
-  if rsp === nothing
-    @warn "Unable to set $(name).$(p): no response"
-    return
+  try
+    v = set!(aid, p, value; index=ndx)
+    v != value && @warn "$(name).$(p) set to $(v)"
+  catch ex
+    ex isa FjageError || rethrow()
+    @warn "Unable to set $(name).$(p): $(ex.msg)"
   end
-  rsp.value != value && @warn "$(name).$(p) set to $(rsp.value)"
   nothing
 end
 
@@ -129,7 +210,7 @@ Base.setproperty!(iaid::_IndexedAgentID, p::Symbol, v) = Base.setproperty!(getfi
 function Base.show(io::IO, iaid::_IndexedAgentID)
   aid = getfield(iaid, :aid)
   if aid.owner !== nothing
-    rsp = aid << ParameterReq(index=getfield(iaid, :ndx))
+    rsp = _peek(aid, ParameterReq(index=getfield(iaid, :ndx)))
     if rsp !== nothing
       println(io, rsp)
       return
