@@ -39,6 +39,15 @@ julia> get(a)                         # all parameters, as a dictionary
 value. Both functions throw an error if the agent does not respond, or does not have
 the parameter. The error types are listed on the Errors page.
 
+Both functions accept a type as the last argument. The value is then converted to
+that type, and the type of the result is known to the caller:
+```julia
+julia> get(shell, "language", Symbol)
+:Groovy
+```
+A `ProtocolError` is thrown if the value cannot be converted, or if the parameter has
+no value and the type does not include `Nothing`.
+
 The property notation (`shell.language`, `a[1].z = 14`) is a shorthand for the
 same operations. It returns `nothing` when the parameter cannot be read, and logs a
 warning when it cannot be set.

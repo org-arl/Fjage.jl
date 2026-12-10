@@ -4,10 +4,32 @@
 using Test
 using Fjage
 import Sockets
+import Base64
 
 const JSON = Fjage.JSON
 
 @agent struct LTAgent end
+
+@message "org.arl.fjage.test.LTDataNtf" struct LTDataNtf
+  floats::Vector{Float64} = Float64[]
+  kind::Union{Symbol,Nothing} = :none
+  kinds::Vector{Symbol} = Symbol[]
+  gain::Float64 = 0.0
+  count::Int = 0
+  bytes::Union{Vector{UInt8},Nothing} = nothing
+  words::Vector{UInt16} = UInt16[]
+  signal::Union{Vector{ComplexF64},Nothing} = nothing
+  peer::Union{AgentID,Nothing} = nothing
+  extra::Any = nothing
+end
+
+inflate(clazz, data) = Fjage._inflate(JSON.parse("""{"clazz": "$clazz", "data": $data}"""))
+ltdata(data) = inflate("org.arl.fjage.test.LTDataNtf", data)
+
+function roundtrip(msg)
+  clazz, data = Fjage._prepare(msg)
+  Fjage._inflate(JSON.parse(JSON.json(Dict("clazz" => clazz, "data" => data))))
+end
 
 # start a stand-in master container, and return its server socket and port. The
 # `handler(sock, json, n)` is called for each JSON line received on the n-th connection.
@@ -250,6 +272,66 @@ end
   close(server)
 end
 
+@testset "message decoding by field type" begin
+  @test ltdata("""{"floats": [1, 2.5]}""").floats == [1.0, 2.5]
+  @test ltdata("""{"floats": [1, 2]}""").floats isa Vector{Float64}
+  @test ltdata("""{"floats": []}""").floats isa Vector{Float64}
+  @test ltdata("""{"kind": "data"}""").kind === :data
+  @test ltdata("""{"kind": null}""").kind === nothing
+  @test ltdata("""{"kinds": ["a", "b"]}""").kinds == [:a, :b]
+  @test isnan(ltdata("""{"gain": null}""").gain)
+  @test ltdata("""{"gain": 3}""").gain === 3.0
+  @test ltdata("""{"count": 3.0}""").count === 3
+  @test ltdata("""{"peer": "#news"}""").peer == AgentID("news", true)
+  msg = ltdata("""{"msgID": "m1", "perf": "REQUEST", "sender": "a", "recipient": "b", "inReplyTo": "m0"}""")
+  @test msg.messageID == "m1"
+  @test msg.performative === Performative.REQUEST
+  @test msg.sender == AgentID("a")
+  @test msg.recipient == AgentID("b")
+  @test msg.inReplyTo == "m0"
+  msg = @test_logs (:warn, r"Error setting field count") ltdata("""{"count": 3.5, "gain": 2.0}""")
+  @test msg.count == 0
+  @test msg.gain == 2.0
+  @test ltdata("""{"unknown": 1, "gain": 2.0}""").gain == 2.0
+  msg = roundtrip(LTDataNtf(floats=[1.0, NaN, Inf], bytes=UInt8[1, 200], words=UInt16[1, 65535],
+    signal=[1.0 + 2.0im, 3.0 + 4.0im], kinds=[:p], peer=AgentID("x")))
+  @test isequal(msg.floats, [1.0, NaN, Inf])
+  @test msg.bytes == UInt8[1, 200]
+  @test msg.words == UInt16[1, 65535]
+  @test msg.signal == [1.0 + 2.0im, 3.0 + 4.0im]
+  @test msg.kinds == [:p]
+  @test msg.peer == AgentID("x")
+end
+
+@testset "decoding of values with no declared type" begin
+  decoded(json) = ltdata("""{"extra": $json}""").extra
+  @test decoded("[1, 2, 3]") isa Vector{Int64}
+  @test decoded("[1, 2.5]") == [1.0, 2.5]
+  @test decoded("[1, 2.5]") isa Vector{Float64}
+  @test decoded("[1, 2.0]") isa Vector{Float64}
+  @test decoded("""["a", "b"]""") isa Vector{String}
+  @test decoded("[true, false]") isa Vector{Bool}
+  @test decoded("""[1, "a"]""") isa Vector{Any}
+  @test decoded("[1, null]") isa Vector{Any}
+  @test decoded("[1, true]") isa Vector{Any}
+  @test decoded("[]") isa Vector{Any}
+  @test decoded("[[1, 2], [3, 4]]") isa Vector{Vector{Int64}}
+  @test decoded("[[1, 2], [3.5]]") == [[1, 2], [3.5]]
+  msg = inflate("org.arl.fjage.test.LTUnknown", """{"a": [1, 2.5], "b": [1, "x"], "c": [[1, 2], [3, 4]],
+    "perf": "AGREE", "sender": "s", "msgID": "m1"}""")
+  @test msg isa GenericMessage
+  @test msg.a isa Vector{Float64}
+  @test msg.b == Any[1, "x"]
+  @test msg.c isa Vector{Vector{Int64}}
+  @test msg.performative === Performative.AGREE
+  @test msg.sender == AgentID("s")
+  @test msg.messageID == "m1"
+  data = Base64.base64encode(reinterpret(UInt8, [1.0, 2.0, 3.0, 4.0]))
+  msg = inflate("org.arl.fjage.test.LTUnknown", """{"z": {"clazz": "[D", "data": "$data"}, "z__isComplex": true}""")
+  @test msg.z == [1.0 + 2.0im, 3.0 + 4.0im]
+  @test !haskey(msg, :z__isComplex)
+end
+
 @testset "Gateway default timeouts" begin
   server, port = fakemaster((sock, json, n) -> nothing)
   gw = Gateway("127.0.0.1", port; timeout=300)
@@ -336,6 +418,43 @@ end
   close(gw)
   @test sprint(show, MIME"text/plain"(), a) == "a"
   @test sprint(show, a[1]) == "a[1]"
+  close(server)
+end
+
+@testset "AgentID typed parameters" begin
+  values = Dict("x" => 1, "adjusted" => 11999.5, "mode" => "fast", "taps" => [1, 2.5])
+  server, port = fakemaster() do sock, json, n
+    issend(json) || return
+    req = json["message"]["data"]
+    param = req["param"]
+    rsp = Dict{String,Any}("param" => param)
+    haskey(values, param) && (rsp["value"] = param == "x" ? get(req, "value", 1) : values[param])
+    replyto(sock, json, "org.arl.fjage.param.ParameterRsp", param == "missing" ? Dict() : rsp)
+  end
+  gw = Gateway("127.0.0.1", port)
+  a = agent(gw, "a")
+  @test (@inferred get(a, "x", Int)) === 1
+  @test (@inferred get(a, :x, Float64)) === 1.0
+  @test get(a, "x", Int; index=3) === 1
+  @test get(a, "mode", Symbol) === :fast
+  @test get(a, "mode", String) == "fast"
+  @test get(a, "taps", Vector{Float64}) == [1.0, 2.5]
+  @test get(a, "adjusted", Float64) === 11999.5
+  @test (@inferred Union{Int,Nothing} get(a, "empty", Union{Int,Nothing})) === nothing
+  @test get(a, "x", Union{Int,Nothing}) === 1
+  @test_throws ProtocolError get(a, "empty", Int)
+  @test_throws ProtocolError get(a, "empty", Float64)
+  @test_throws ProtocolError get(a, "adjusted", Int)
+  @test_throws ProtocolError get(a, "mode", Int)
+  @test_throws ParameterUnavailableError get(a, "missing", Int)
+  @test (@inferred set!(a, "x", 7, Int)) === 7
+  @test set!(a, "x", 7, Float64) === 7.0
+  @test set!(a, "adjusted", 12000, Float64) === 11999.5
+  @test set!(a, "adjusted", 12000) === 11999.5
+  @test_throws ProtocolError set!(a, "adjusted", 12000, Int)
+  err = outcome(() -> set!(a, "adjusted", 12000, Int))
+  @test occursin("was set to 11999.5", err.msg)
+  close(gw)
   close(server)
 end
 
