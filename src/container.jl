@@ -1346,8 +1346,17 @@ function _listener_waiting(a::Agent, msg::Message, priority::Int)
   lock(a._processmsg) do
     for (filt, ch, p) ∈ a._listeners
       priority ≤ p && return false
-      _matches(filt, msg) && return true
+      _accepts(filt, msg) && return true
     end
+    false
+  end
+end
+
+function _accepts(filt, msg)
+  try
+    _matches(filt, msg)
+  catch ex
+    @warn "Message filter failed: $(ex)"
     false
   end
 end
@@ -1375,7 +1384,7 @@ function _msgloop(a::Agent)
         @debug "Deliver messages in $(a) [qlen=$(length(a._msgqueue))]"
         filter!(a._msgqueue) do msg
           for (filt, ch, p) ∈ a._listeners
-            if _matches(filt, msg)
+            if _accepts(filt, msg)
               isready(ch) && return true
               try
                 put!(ch, msg)

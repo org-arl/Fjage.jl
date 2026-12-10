@@ -741,6 +741,30 @@ end
   shutdown(c)
 end
 
+@testset "filter that throws" begin
+  logger = Test.TestLogger()
+  Fjage.Logging.with_logger(logger) do
+    c = Container()
+    start(c)
+    a1 = CTAgent()
+    a2 = CTAgent()
+    add(c, "cta1", a1)
+    add(c, "cta2", a2)
+    sleep(0.1)
+    broken = @async receive(a2, msg -> error("broken filter"), 1000)
+    sleep(0.1)
+    rx = @async receive(a2, CTMsg, 5000; priority=-50)
+    sleep(0.1)
+    ctsend(a1, "cta2", 7)
+    msg = fetch(rx)
+    @test msg isa CTMsg
+    @test msg.x == 7
+    @test fetch(broken) === nothing
+    shutdown(c)
+  end
+  @test any(log -> log.level == Fjage.Logging.Warn && occursin(r"Message filter failed.*broken filter", log.message), logger.logs)
+end
+
 @testset "MessageBehavior message type" begin
   act = (a, b, msg) -> nothing
   @test MessageBehavior(act) isa MessageBehavior{Message}
