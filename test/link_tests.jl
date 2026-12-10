@@ -201,6 +201,43 @@ end
   close(server)
 end
 
+@testset "Gateway typed messages" begin
+  replies = Dict("org.arl.fjage.shell.GetFileReq" => "org.arl.fjage.shell.GetFileRsp",
+    "org.arl.fjage.shell.DeleteFileReq" => "org.arl.fjage.test.LTUnknown")
+  server, port = fakemaster() do sock, json, n
+    issend(json) || return
+    clazz = get(replies, json["message"]["clazz"], "org.arl.fjage.Message")
+    replyto(sock, json, clazz, Dict("filename" => "f"))
+  end
+  gw = Gateway("127.0.0.1", port; timeout=2000)
+  shell = AgentID("shell")
+  rsp = @inferred Union{GetFileRsp,Nothing} request(gw, GetFileReq(recipient=shell), GetFileRsp)
+  @test rsp isa GetFileRsp
+  @test rsp.filename == "f"
+  @test request(gw, GetFileReq(recipient=shell), GetFileRsp, 2000) isa GetFileRsp
+  @test request(agent(gw, "shell"), GetFileReq(), GetFileRsp) isa GetFileRsp
+  @test request(agent(gw, "shell"), GetFileReq(), GetFileRsp, 2000) isa GetFileRsp
+  @test request(gw, ShellExecReq(recipient=shell), GetFileRsp) === nothing
+  @test receive(gw) === nothing
+  rsp = @inferred Union{GetFileRsp,BareMessage,Nothing} request(gw, ShellExecReq(recipient=shell), Union{GetFileRsp,BareMessage})
+  @test rsp isa BareMessage
+  @test (@inferred Union{GetFileRsp,Nothing} receive(gw, GetFileRsp)) === nothing
+  send(gw, ShellExecReq(recipient=shell))
+  send(gw, GetFileReq(recipient=shell))
+  @test receive(gw, GetFileRsp, 2000) isa GetFileRsp
+  @test receive(gw, GetFileRsp, 200) === nothing
+  @test receive(gw, Union{GetFileRsp,BareMessage}, 2000) isa BareMessage
+  send(gw, GetFileReq(recipient=shell))
+  @test receive(gw, Union{GetFileRsp,BareMessage}, 2000) isa GetFileRsp
+  send(gw, ShellExecReq(recipient=shell))
+  send(gw, DeleteFileReq(recipient=shell))
+  msg = receive(gw, GenericMessage, 2000)
+  @test msg isa GenericMessage
+  @test classname(msg) == "org.arl.fjage.test.LTUnknown"
+  close(gw)
+  close(server)
+end
+
 @testset "Gateway default timeouts" begin
   server, port = fakemaster((sock, json, n) -> nothing)
   gw = Gateway("127.0.0.1", port; timeout=300)
