@@ -200,7 +200,7 @@ function _matches(filt, msg)
   elseif typeof(filt) <: AbstractString
     return msg.inReplyTo == filt
   elseif typeof(filt) <: Function
-    return filt(msg)
+    return Base.invokelatest(filt, msg)
   end
   false
 end
