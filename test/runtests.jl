@@ -3,7 +3,6 @@ using Fjage
 using Base64
 import Sockets
 
-# start fjåge
 
 println("Starting fjåge...")
 cp = replace(read(`find lib -name '*.jar'`, String), "\n" => ":")
@@ -11,7 +10,6 @@ master = open(`java -cp $cp org.arl.fjage.shell.GroovyBoot etc/initrc.groovy`)
 try
   sleep(2)
 
-  # tests
 
   println("Starting tests...")
 
@@ -57,7 +55,6 @@ try
       s2 = agentforservice(gw, "org.arl.fjage.shell.Services.SHELL", 3000)
       @test typeof(s2) <: AgentID
       @test s2.name == "shell"
-      # short timeout to a bogus service returns nothing without hanging
       @test agentforservice(gw, "org.arl.dummy.Services.DUMMY", 500) === nothing
     end
 
@@ -87,7 +84,6 @@ try
     end
 
     @testset "AbstractString names accepted" begin
-      # SubString (e.g. from strip/split) must be accepted, not only String
       svc = strip("  org.arl.fjage.shell.Services.SHELL  ")
       @test svc isa SubString{String}
       @test agentforservice(gw, svc).name == "shell"
@@ -120,7 +116,6 @@ try
       rsp = take!(channel)
       @test typeof(rsp) <: Message
       @test rsp.performative == Performative.AGREE
-      # make sure response is removed
       rsp = receive(gw)
       @test isnothing(rsp)
     end
@@ -138,7 +133,6 @@ try
       end
       @test typeof(rsp) <: Message
       @test rsp.performative == Performative.AGREE
-      # make sure response is removed
       rsp = receive(gw)
       @test isnothing(rsp)
     end
@@ -221,7 +215,6 @@ try
       send(ntf, ShellExecReq(command="1+2"))
       msg = take!(channel)
       @test typeof(msg) <: ShellExecReq
-      # make sure response is removed
       msg = receive(gw, ShellExecReq)
       @test isnothing(msg)
     end
@@ -239,7 +232,6 @@ try
       end
       @test typeof(msg) <: ShellExecReq
 
-      # Make sure response is removed
       msg = receive(gw, ShellExecReq)
       @test isnothing(msg)
     end
@@ -373,7 +365,6 @@ try
       rsp = request(sa, ShellExecReq(recipient=AgentID("shell"), command="1+2"), 5000)
       @test typeof(rsp) <: Message
       @test rsp.performative == Performative.AGREE
-      # Java and Julia containers stamp messages on the same time base
       @test abs(rsp.sentAt - currenttimemillis(sa)) < 60000
       shutdown(c)
       @test agentforservice(c, "org.arl.fjage.shell.Services.SHELL", sa) === nothing
@@ -383,7 +374,6 @@ try
     @testset "reconnect" begin
       flush(gw)
       close(gw.link.sock)
-      # a message sent while the connection is down is queued, and sent after reconnecting
       @test send(gw, ShellExecReq(recipient=shell, command="1+2")) == true
       rsp = receive(gw, 10000)
       @test typeof(rsp) <: Message
@@ -434,7 +424,6 @@ try
   end
 
 finally
-  # stop fjåge
   println("Stopping fjåge...")
   kill(master)
 end
@@ -452,7 +441,6 @@ include("link_tests.jl")
   add(c, a)
 
   @testset "delay" begin
-    # test that delay indeed delays for at least as long as promised
     dt = 100
     t = zeros(Int, 10)
     cond = Threads.Condition()
@@ -472,7 +460,6 @@ include("link_tests.jl")
   end
 
   @testset "stop" begin
-    # test that CoroutineBehaviors can be stopped during delays
     flag = false
     b = CoroutineBehavior() do a, b
       delay(b, 1000)
@@ -487,7 +474,6 @@ include("link_tests.jl")
   end
 
   @testset "lock" begin
-    # test that CoroutineBehaviors lock the agent while they are running
     dt = 1000
     t0 = Fjage.nanotime(a) ÷ 1_000_000
     t1 = -1
@@ -528,12 +514,10 @@ end
   @test classname(RegisteredNtf()) == "org.arl.fjage.test.RegisteredNtf"
   @test Fjage._messageclass_lookup("org.arl.fjage.test.RegisteredNtf") === RegisteredNtf
 
-  # serialization uses the registered class name
   clazz, data = Fjage._prepare(RegisteredNtf(value=2.5))
   @test clazz == "org.arl.fjage.test.RegisteredNtf"
   @test data[:value] == 2.5
 
-  # deserialization creates an instance of the registered type
   msg = Fjage._inflate(Fjage.JSON.parse("""
     {
       "clazz": "org.arl.fjage.test.RegisteredNtf",
@@ -544,7 +528,6 @@ end
   @test msg.messageID == "abc"
   @test msg.sender == AgentID("A")
 
-  # unregistered classes fall back to a GenericMessage retaining the class name
   msg = Fjage._inflate(Fjage.JSON.parse("""
     {
       "clazz": "org.arl.fjage.test.UnregisteredNtf",
@@ -554,12 +537,10 @@ end
   @test classname(msg) == "org.arl.fjage.test.UnregisteredNtf"
   @test msg.value == 3.5
 
-  # registermessages() rebuilds the registry, including explicitly registered types
   delete!(Fjage._messageclasses, "org.arl.fjage.test.RegisteredNtf")
   Fjage.registermessages()
   @test Fjage._messageclass_lookup("org.arl.fjage.test.RegisteredNtf") === RegisteredNtf
 
-  # re-registering under the same name with a different type warns and replaces
   @test_logs (:warn, r"already registered") registermessage("org.arl.fjage.test.RegisteredNtf", RegisteredNtf2)
   @test Fjage._messageclass_lookup("org.arl.fjage.test.RegisteredNtf") === RegisteredNtf2
   @test_logs (:warn, r"already registered") registermessage("org.arl.fjage.test.RegisteredNtf", RegisteredNtf)
@@ -618,7 +599,7 @@ end
     end
     close(sock)
   end
-  # on its own thread, so a gateway that spins instead of stopping fails the test rather than hanging it
+  # on its own thread, so that a gateway that spins fails the test instead of hanging it
   gw = fetch(Threads.@spawn Gateway("127.0.0.1", port; reconnect=false))
   @test timedwait(() -> !isopen(gw.link.sock), 5.0) === :ok
   @test_throws GatewayClosedError receive(gw)

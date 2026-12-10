@@ -122,30 +122,25 @@ end
   b = CyclicBehavior((a, b) -> Threads.atomic_add!(n, 1))
   add(a, b)
   @test waitfor(() -> n[] > 10)
-  # block pauses the behavior
   block(b)
   @test isblocked(b)
   sleep(0.2)
   n1 = n[]
   sleep(0.2)
   @test n[] == n1
-  # block is idempotent: a second block must not replace the condition
+  # a second block must not replace the condition
   cond = b.block
   block(b)
   @test b.block === cond
-  # restart resumes the behavior
   restart(b)
   @test waitfor(() -> n[] > n1)
-  # restart on an unblocked behavior is a no-op
   restart(b)
   @test !isblocked(b)
-  # timed block auto-restarts
   block(b, 100)
   @test isblocked(b)
   @test waitfor(() -> !isblocked(b))
   n2 = n[]
   @test waitfor(() -> n[] > n2)
-  # stop terminates the behavior, even while blocked
   block(b)
   stop(b)
   @test waitfor(() -> done(b) && !(b in a._behaviors))
@@ -165,7 +160,6 @@ end
   @test fired[] == -1
   @test waitfor(() -> done(b))
   @test fired[] >= 400
-  # stopping a waker mid-block must terminate it promptly and without error
   b2 = WakerBehavior((a, b) -> nothing, 60000)
   add(a, b2)
   @test waitfor(() -> isblocked(b2))
@@ -184,7 +178,7 @@ end
   @test waitfor(() -> tickcount(b) ≥ 5)
   stop(b)
   @test waitfor(() -> done(b) && !(b in a._behaviors))
-  # ticks keep to a fixed schedule, whatever time the action takes
+  # ticks keep to a fixed schedule when the action is slow
   ticks = Int64[]
   b = TickerBehavior(100) do a, b
     push!(ticks, Fjage.nanotime(a))
@@ -196,7 +190,7 @@ end
   stop(b)
   elapsed = (ticks[1:6] .- t0) ./ 1e6
   @test all(abs.(elapsed .- 100 .* (1:6)) .< 60)
-  # a tick that is more than a period late is not followed by a burst of ticks
+  # a late tick is not followed by a burst of ticks
   ticks = Int64[]
   b = TickerBehavior(50) do a, b
     push!(ticks, Fjage.nanotime(a))
@@ -232,8 +226,7 @@ end
   n = Threads.Atomic{Int}(0)
   b = CyclicBehavior((a, b) -> Threads.atomic_add!(n, 1))
   add(a, b)
-  # hammer block/restart (untimed and timed) from concurrent tasks; the behavior
-  # must survive without hanging or crashing, and still run afterwards
+  # concurrent block and restart must not hang or crash the behavior
   hammers = [Threads.@spawn begin
       for _ in 1:250
         block(b)
@@ -264,7 +257,6 @@ end
   @test waitfor(() -> done(b))
   @test b.log == [:S1, :S2]
   @test state(b) == Fjage.FINAL
-  # reset makes the FSM reusable
   reset(b)
   @test state(b) == Fjage.INIT
   empty!(b.log)
@@ -281,8 +273,7 @@ end
   a2 = CTAgent()
   add(c, "cta1", a1)
   add(c, "cta2", a2)
-  # send & receive (blocking, with filter); a receive with a non-matching filter
-  # must time out while a matching receive gets the message
+  # a receive with a non-matching filter times out while a matching one gets the message
   rcv1 = Threads.@spawn receive(a2, CTReq, 1000)
   rcv2 = Threads.@spawn receive(a2, CTMsg, 5000)
   sleep(0.2)
@@ -292,7 +283,6 @@ end
   @test rsp.x == 7
   @test rsp.sender == AgentID("cta1")
   @test fetch(rcv1) === nothing
-  # topics
   t = topic("ct-news")
   subscribe(a2, t)
   rcv = Threads.@spawn receive(a2, CTMsg, 5000)
@@ -322,19 +312,15 @@ end
   @test rsp isa CTMsg
   @test rsp.performative == Performative.AGREE
   @test rsp.x == 42
-  # unhandled requests are answered with NOT_UNDERSTOOD by the default handler
   req = CTReq()
   req.recipient = AgentID("cta1")
   rsp = request(echo, req, 5000)
   @test rsp !== nothing
   @test rsp.performative == Performative.NOT_UNDERSTOOD
-  # messages are stamped with the time in milliseconds since the Unix epoch
   @test abs(rsp.sentAt - time() * 1000) < 5000
-  # a zero timeout sends the request, and returns without waiting
   req = CTReq()
   req.recipient = AgentID("ctecho")
   @test request(a1, req, 0) === nothing
-  # a message ID is a filter for responses to that message
   req = CTReq()
   req.recipient = AgentID("ctecho")
   send(a1, req)
@@ -452,7 +438,6 @@ end
   # message delivery (put! into a full channel under the _processmsg lock)
   stop(b)
   @test waitfor(() -> !(b in a2._behaviors); timeout=30.0)
-  # the agent must remain responsive after the behavior is gone
   req = CTReq()
   req.recipient = AgentID("cta2")
   rsp = request(a1, req, 5000)

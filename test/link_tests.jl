@@ -151,11 +151,9 @@ end
     end
   end
   gw = Gateway("127.0.0.1", port)
-  # a query that is waiting when the connection drops is sent again after reconnecting
   t = @elapsed alist = agents(gw, 10000)
   @test [a.name for a ∈ alist] == ["a"]
   @test t < 9.0
-  # messages sent while reconnecting are queued, and sent in order after reconnecting
   close(gw.link.sock)
   @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="one")) == true
   @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="two")) == true
@@ -165,7 +163,7 @@ end
   @test containsagent(gw, AgentID("a")) == true
   @test containsagent(gw, "b") == false
   @test [take!(received) for _ ∈ 1:3] == ["one", "two", "ask"]
-  # the outgoing queue is bounded, and drops the oldest messages
+  # a full queue drops the oldest messages
   lock(gw.link.lock) do
     gw.link.state = :reconnecting
     @test_logs (:warn, r"queue full") for i ∈ 1:Fjage.MAX_QUEUE_LEN+2
@@ -187,12 +185,11 @@ end
     replyto(sock, json, "org.arl.fjage.Message", Dict())
   end
   gw = Gateway("127.0.0.1", port; timeout=300)
-  # the gateway leaves sentAt for the container to fill in
+  # sentAt is left for the container to fill in
   req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
   @test send(gw, req) == true
   @test get(take!(sent)["data"], "sentAt", 0) == 0
   @test req.sentAt == 0
-  # a message ID is a filter for responses to that message
   @test receive(gw, "no-such-id", 200) === nothing
   rsp = receive(gw, req.messageID, 2000)
   @test rsp isa Message
@@ -249,7 +246,6 @@ end
   end
   gw = Gateway("127.0.0.1", port)
   a = agent(gw, "a")
-  # get
   @test get(a, "x") == 1
   @test get(a, :x) == 1
   @test get(a, "my.Params.y") == 2
@@ -263,7 +259,6 @@ end
   while isready(requests) take!(requests) end
   @test get(a, "x"; index=3) == 1
   @test take!(requests)["index"] == 3
-  # set!
   @test set!(a, "x", 7) == 7
   @test set!(a, "clamped", 27) == 10
   @test_throws ParameterUnavailableError set!(a, "missing", 1)
@@ -276,7 +271,6 @@ end
   req = take!(requests)
   @test req["index"] == 2
   @test req["value"] == 5
-  # property access keeps returning nothing on errors
   @test a.x == 1
   @test a[3].x == 1
   @test a.missing === nothing
@@ -286,7 +280,6 @@ end
   @test_logs (:warn, r"Unable to set a.missing") setproperty!(a, :missing, 1)
   @test_logs (:warn, r"Unable to set odd.x") setproperty!(agent(gw, "odd"), :x, 1)
   @test_throws ErrorException setproperty!(a, :name, "b")
-  # displaying an agentID does not throw
   @test sprint(show, MIME"text/plain"(), agent(gw, "odd")) isa String
   close(gw)
   @test sprint(show, MIME"text/plain"(), a) == "a"
@@ -313,7 +306,7 @@ end
   end
   c = SlaveContainer("127.0.0.1", port)
   a = LTAgent()
-  # a container that is not running answers from what it knows locally
+  # before start, queries are answered locally
   add(c, "local", a)
   @test agentforservice(a, "svc") === nothing
   @test agentsforservice(a, "svc") == AgentID[]
@@ -330,7 +323,6 @@ end
   @test canlocateagent(c, "nobody") == false
   @test ps(c) == [("remote", ""), ("local", "")]
   @test_throws ArgumentError add(c, "remote", LTAgent())
-  # queries that the master does not answer time out
   Fjage.default_directory_timeout(c, 300)
   silent[] = true
   @test_throws FjageTimeoutError agentforservice(a, "silent", 200)
@@ -374,9 +366,7 @@ end
   a = LTAgent()
   add(c, "local", a)
   start(c)
-  # a query that is waiting when the connection drops is sent again after reconnecting
   @test agentforservice(a, "svc", 10000) == AgentID("remote")
-  # messages sent while reconnecting are queued
   close(c.link.sock)
   @test send(a, ShellExecReq(recipient=AgentID("remote"), command="one")) == true
   @test send(a, ShellExecReq(recipient=AgentID("remote"), command="two")) == true
