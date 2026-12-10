@@ -197,6 +197,8 @@ function _matches(filt, msg)
     return typeof(msg) <: filt
   elseif typeof(filt) <: Message
     return msg.inReplyTo == filt.messageID
+  elseif typeof(filt) <: AbstractString
+    return msg.inReplyTo == filt
   elseif typeof(filt) <: Function
     return filt(msg)
   end
@@ -496,13 +498,21 @@ end
 Extract parameter `param` from a parameter response message.
 """
 function Base.get(p::ParameterRsp, key)
+  v = _lookup(p, key)
+  v === nothing ? nothing : something(v)
+end
+
+# parameter names match with or without their qualifier
+_sameparam(a, b) = a == b || endswith(a, "." * b) || endswith(b, "." * a)
+
+# value of a parameter in a response wrapped in Some, or nothing if the response lacks it
+function _lookup(p::ParameterRsp, key)
   skey = string(key)
-  dskey = "." * skey
-  (!isnothing(p.param) && (p.param == skey || endswith(p.param, dskey))) && return p.value
+  p.param !== nothing && _sameparam(p.param, skey) && return Some(p.value)
   vals = p.values
   if vals !== nothing
     for (k, v) ∈ vals
-      (k == skey || endswith(k, dskey)) && return v
+      _sameparam(k, skey) && return Some(v)
     end
   end
   nothing
