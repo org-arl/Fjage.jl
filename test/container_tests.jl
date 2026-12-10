@@ -202,6 +202,21 @@ end
   gaps = diff(ticks[1:4]) ./ 1e6
   @test gaps[1] ≥ 300
   @test all(gaps[2:3] .> 25)
+  # after a slow action one tick runs at once, and the ticks return to the schedule
+  ticks = Int64[]
+  slowdone = Ref{Int64}(0)
+  b = TickerBehavior(200) do a, b
+    push!(ticks, Fjage.nanotime(a))
+    length(ticks) == 1 || return
+    sleep(0.5)
+    slowdone[] = Fjage.nanotime(a)
+  end
+  add(a, b)
+  @test waitfor(() -> length(ticks) ≥ 4)
+  stop(b)
+  @test (ticks[2] - slowdone[]) / 1e6 < 50
+  @test (ticks[3] - ticks[2]) / 1e6 < 150
+  @test (ticks[4] - ticks[3]) / 1e6 > 120
   shutdown(c)
 end
 
