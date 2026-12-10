@@ -765,6 +765,20 @@ end
   @test any(log -> log.level == Fjage.Logging.Warn && occursin(r"Message filter failed.*broken filter", log.message), logger.logs)
 end
 
+@testset "message IDs" begin
+  ids = [CTMsg().messageID for _ ∈ 1:1000]
+  @test allunique(ids)
+  @test all(id -> occursin(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", id), ids)
+  @test clone(CTMsg()).messageID ∉ ids
+  @test GenericMessage("org.arl.fjage.test.CTUnknown").messageID ∉ ids
+  Fjage.Random.seed!(1)
+  id1 = CTMsg().messageID
+  Fjage.Random.seed!(1)
+  @test CTMsg().messageID != id1
+  ids = fetch.([Threads.@spawn [CTMsg().messageID for _ ∈ 1:1000] for _ ∈ 1:4])
+  @test allunique(reduce(vcat, ids))
+end
+
 @testset "MessageBehavior message type" begin
   act = (a, b, msg) -> nothing
   @test MessageBehavior(act) isa MessageBehavior{Message}
