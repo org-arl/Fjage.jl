@@ -2046,7 +2046,10 @@ parameters via `ParameterReq` and `ParameterRsp` messages. An agent providing
 parameters can advertise its parameters by providing an implementation for the
 `params(a)` method (or `params(a, ndx)` method for indexed parameters). The
 method returns a list of name-symbol pairs. Each entry represents a parameter
-with the specified name, and dispatched using the specified symbol. Get and set
+with the specified name, and dispatched using the specified symbol. A request may
+refer to the parameter by its full name, or by the part of the name after its last
+dot (`param1` for `MyAgent.param1`). The symbol is not matched against requests,
+and need not be the same as the name. Get and set
 requests for the parameter are dispatched to `get(a, Val(symbol))` and
 `set(a, Val(symbol), value)` methods (or `get(a, Val(symbol), ndx)` and
 `set(a, Val(symbol), ndx, value)` for indexed parameters). If the method isn't
@@ -2253,9 +2256,9 @@ function _resolve(plist, p, ndx)
   psym === :type && return p, psym
   psym === :title && return p, psym
   psym === :description && return p, psym
-  for (k, v) ∈ plist
-    k == p && return (k, v)
-    v === psym && return (k, v)
-  end
-  nothing
+  n = findfirst(kv -> kv[1] == p, plist)
+  n === nothing && (n = findfirst(kv -> _shortname(kv[1]) == p, plist))
+  n === nothing ? nothing : (plist[n][1], plist[n][2])
 end
+
+_shortname(s) = last(rsplit(s, '.'; limit=2))
