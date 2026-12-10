@@ -1825,7 +1825,8 @@ end
 
 Create a behavior that runs periodically every `millis` milliseconds. The ticks
 keep to a fixed schedule, so the time taken by the action does not delay later
-ticks. If the action takes longer than the period, the missed ticks are skipped.
+ticks. If the action takes longer than the period, one tick runs as soon as the
+action ends, any other missed ticks are skipped, and the schedule then resumes.
 The `action(a::Agent, b::Behavior)` function is called when the
 behavior runs. The `onstart` and `onend` fields in the behavior may be set
 to functions that are called when the behavior is initialized and terminates.
@@ -1862,14 +1863,15 @@ function action(b::TickerBehavior)
       block(b, max(cld(due - nanotime(b.agent), 1_000_000), 0))
       _wait_for_restart(b)
       b.ticks += 1
-      t = nanotime(b.agent)
       try
         b.done || b.action === nothing || _mutex_call(b.action, b.agent, b)
       catch ex
         reconnect(container(b.agent), ex) || logerror(b.agent)
       end
-      due += b.millis * 1_000_000
-      due < t && (due = t + b.millis * 1_000_000)
+      period = b.millis * 1_000_000
+      due += period
+      late = nanotime(b.agent) - due
+      late > 0 && (due += period * fld(late, period))
     end
     b.onend === nothing || _mutex_call(b.onend, b.agent, b)
   catch ex
