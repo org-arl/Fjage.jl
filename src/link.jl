@@ -147,8 +147,16 @@ function _watch(gw)
   JSON.json(JsonObject("action" => "wantsMessagesFor", "agentIDs" => watch))
 end
 
-# update master container about changes to recipient watch list
-_update_watch(gw) = _transmit(gw.link, _watch(gw))
+# update master container about changes to recipient watch list; not queued while
+# disconnected, as the handshake sends the current list on every new connection
+function _update_watch(gw)
+  link = gw.link
+  lock(link.lock) do
+    link.state === :closed && return false
+    link.state === :connected && _write(link, _watch(gw))
+    true
+  end
+end
 
 # respond to master container
 function _respond(gw, rq, rsp)
