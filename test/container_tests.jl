@@ -662,3 +662,20 @@ end
     shutdown(c)
   end
 end
+
+@testset "function filter defined after the agent starts" begin
+  c = Container()
+  start(c)
+  a1 = CTAgent()
+  a2 = CTAgent()
+  add(c, "cta1", a1)
+  add(c, "cta2", a2)
+  sleep(0.1)
+  rx = @async receive(a2, msg -> msg isa CTMsg && msg.x == 7, 5000)
+  sleep(0.1)
+  ctsend(a1, "cta2", 7)
+  msg = fetch(rx)
+  @test msg isa CTMsg
+  @test msg.x == 7
+  shutdown(c)
+end
