@@ -357,6 +357,13 @@ end
 Fjage.params(a::CTParamAgent) = ["ct.Params.x" => :x, "ct.Params.y" => :y, "ct.Params.broken" => :broken]
 Fjage.isreadonly(a::CTParamAgent, ::Val{:y}) = true
 
+@agent struct CTNamedParamAgent
+  copyto::Int = 1
+  mtu::Int = 32
+end
+
+Fjage.params(a::CTNamedParamAgent) = ["copyTo" => :copyto, "phy.MTU" => :mtu]
+
 @testset "agent parameters" begin
   c = Container()
   start(c)
@@ -376,6 +383,20 @@ Fjage.isreadonly(a::CTParamAgent, ::Val{:y}) = true
   @test_throws ParameterUnavailableError set!(p, "nosuch", 1)
   @test p.nosuch === nothing
   @test_throws ArgumentError set!(p, nothing, 1)
+  # a parameter is matched by its name or the last part of its name, not by its symbol
+  named = CTNamedParamAgent()
+  add(c, "ctnamed", named)
+  q = agent(a, "ctnamed")
+  @test get(q, "copyTo") == 1
+  @test set!(q, "copyTo", 6) == 6
+  @test_throws ParameterUnavailableError get(q, "copyto")
+  @test_throws ParameterUnavailableError set!(q, "copyto", 7)
+  @test named.copyto == 6
+  @test get(q, "MTU") == 32
+  @test get(q, "phy.MTU") == 32
+  @test_throws ParameterUnavailableError get(q, "mtu")
+  @test set!(q, "MTU", 64) == 64
+  @test named.mtu == 64
   shutdown(c)
 end
 
