@@ -17,7 +17,7 @@ and `directory_timeout` is the default timeout for directory queries such as
 `agentforservice()`. They default to the values set by `default_timeout()` and
 `default_directory_timeout()`.
 """
-struct Gateway
+struct Gateway{M}
   agentID::AgentID
   link::Link
   subscriptions::Set{String}
@@ -26,29 +26,30 @@ struct Gateway
   msgqueue_lock::ReentrantLock # Protects both msgqueue and tasks_waiting_for_msg
   timeout::Base.RefValue{Int}
   directory_timeout::Base.RefValue{Int}
-  function Gateway(name::AbstractString, host, port::Int; reconnect=true, timeout=Fjage.timeout[],
+  function Gateway{M}(name::AbstractString, host, port::Int; reconnect=true, timeout=Fjage.timeout[],
       directory_timeout=Fjage.directory_timeout[]
-  )
+  ) where M
     startswith(name, "gateway-") || (name = "gateway-" * name)
     link = Link(host, port, reconnect)
     _open(link)
-    gw = new(AgentID(name, false), link, Set{String}(), Message[], Tuple{Task,Int}[], ReentrantLock(),
+    gw = new{M}(AgentID(name, false), link, Set{String}(), Message[], Tuple{Task,Int}[], ReentrantLock(),
       Ref{Int}(timeout), Ref{Int}(directory_timeout))
     @async _run(gw)
     gw
   end
 end
 
-Gateway(host, port::Int; kwargs...) = Gateway("gateway-" * string(uuid1()), host, port; kwargs...)
+Gateway{M}(host, port::Int; kwargs...) where M = Gateway{M}("gateway-" * _newid(), host, port; kwargs...)
+Gateway(args...; kwargs...) = Gateway{Nothing}(args...; kwargs...)
 
-Base.show(io::IO, gw::Gateway) = print(io, gw.agentID.name)
+Base.show(io::IO, gw::Gateway) = print(io, name(gw.agentID))
 
 """
     name(gw)
 
 Get the name of the gateway.
 """
-name(gw::Gateway) = gw.agentID.name
+name(gw::Gateway) = name(gw.agentID)
 
 """
     default_timeout(gw::Gateway, millis)
@@ -66,8 +67,8 @@ default_directory_timeout(gw::Gateway, millis) = (gw.directory_timeout[] = milli
 
 _timeout(gw::Gateway) = gw.timeout[]
 
-_agents(gw::Gateway) = [gw.agentID.name]
-_agents_types(gw::Gateway) = [(gw.agentID.name, "Gateway")]
+_agents(gw::Gateway) = [name(gw.agentID)]
+_agents_types(gw::Gateway) = [(name(gw.agentID), "Gateway")]
 _subscriptions(gw::Gateway) = gw.subscriptions
 _services(gw::Gateway) = String[]
 _agentsforservice(gw::Gateway, svc) = String[]
@@ -76,7 +77,7 @@ _shutdown(gw::Gateway) = close(gw)
 _alive(gw::Gateway) = nothing
 _isclosed(gw::Gateway) = gw.link.state === :closed
 
-function _deliver(gw::Gateway, msg::Message, relay::Bool)
+function _deliver(gw::Gateway, @nospecialize(msg::Message), relay::Bool)
   lock(gw.msgqueue_lock) do
     waiting = gw.tasks_waiting_for_msg
     idx = 1
@@ -94,7 +95,7 @@ function _deliver(gw::Gateway, msg::Message, relay::Bool)
         taken === true && return
       end
     end
-    push!(gw.msgqueue, msg)
+    push!(gw.msgqueue, msg::Message)
     deleteat!(gw.msgqueue, 1:(length(gw.msgqueue) - MAX_QUEUE_LEN))
   end
 end
@@ -127,8 +128,9 @@ the service. Throws `FjageTimeoutError` if the master container does not respond
 within `timeout` milliseconds.
 """
 function agentforservice(gw::Gateway, svc::AbstractString, timeout=gw.directory_timeout[])
-  rsp = _query(gw, JsonObject("action" => "agentForService", "service" => svc), timeout)
-  haskey(rsp, "agentID") ? AgentID(rsp["agentID"], false, gw) : nothing
+  rsp = _query(gw, (; action="agentForService", service=String(svc)), timeout)
+  aid = get(rsp, "agentID", nothing)
+  aid isa String ? AgentID(aid, false, gw) : nothing
 end
 
 """
@@ -138,8 +140,8 @@ Find all agents that provide a named service. Throws `FjageTimeoutError` if the 
 container does not respond within `timeout` milliseconds.
 """
 function agentsforservice(gw::Gateway, svc::AbstractString, timeout=gw.directory_timeout[])
-  rsp = _query(gw, JsonObject("action" => "agentsForService", "service" => svc), timeout)
-  haskey(rsp, "agentIDs") ? [AgentID(a, false, gw) for a ∈ rsp["agentIDs"]] : AgentID[]
+  rsp = _query(gw, (; action="agentsForService", service=String(svc)), timeout)
+  _agentids(gw, get(rsp, "agentIDs", nothing))
 end
 
 """
@@ -149,8 +151,8 @@ Find all agents running on the master container. Throws `FjageTimeoutError` if t
 master container does not respond within `timeout` milliseconds.
 """
 function agents(gw::Gateway, timeout=gw.directory_timeout[])
-  rsp = _query(gw, JsonObject("action" => "agents"), timeout)
-  haskey(rsp, "agentIDs") ? [AgentID(a, false, gw) for a ∈ rsp["agentIDs"]] : AgentID[]
+  rsp = _query(gw, (; action="agents"), timeout)
+  _agentids(gw, get(rsp, "agentIDs", nothing))
 end
 
 """
@@ -163,8 +165,8 @@ the master container does not respond within `timeout` milliseconds.
 containsagent(gw::Gateway, aid::AgentID, timeout=gw.directory_timeout[]) = containsagent(gw, aid.name, timeout)
 
 function containsagent(gw::Gateway, aid::AbstractString, timeout=gw.directory_timeout[])
-  rsp = _query(gw, JsonObject("action" => "agents"), timeout)
-  aid ∈ get(rsp, "agentIDs", ())
+  rsp = _query(gw, (; action="agents"), timeout)
+  String(aid) ∈ _strings(get(rsp, "agentIDs", nothing))
 end
 
 """
@@ -174,8 +176,8 @@ Find all services available on the master container. Throws `FjageTimeoutError` 
 the master container does not respond within `timeout` milliseconds.
 """
 function services(gw::Gateway, timeout=gw.directory_timeout[])
-  rsp = _query(gw, JsonObject("action" => "services"), timeout)
-  haskey(rsp, "services") ? Vector{String}(rsp["services"]) : String[]
+  rsp = _query(gw, (; action="services"), timeout)
+  _strings(get(rsp, "services", nothing))
 end
 
 """
@@ -341,6 +343,33 @@ function _fill!(msg::GenericMessage, data)
 end
 
 _inflate(json) = _fill!(_messageclass_lookup(json["clazz"])(), _decode(json["data"]))
+_inflate(owner, json::JsonObject) = _inflate(json)
+
+function _inflate(::Gateway{M}, json::JsonObject) where {M<:Tuple}
+  clazz = get(json, "clazz", nothing)
+  data = get(json, "data", nothing)
+  clazz isa String || return nothing
+  data isa JsonObject || return nothing
+  _inflate(M, clazz, data)
+end
+
+function _strings(@nospecialize(v))
+  v isa Vector{Any} || return String[]
+  String[x for x ∈ v if x isa String]
+end
+
+_agentids(gw::Gateway, @nospecialize(v)) = AgentID[AgentID(a, false, gw) for a ∈ _strings(v)]
+
+function send(gw::Gateway{M}, msg) where {M<:Tuple}
+  msg.sender = gw.agentID
+  io = IOBuffer()
+  print(io, "{\"action\":\"send\",\"relay\":true,\"message\":")
+  _encode(io, msg)
+  print(io, '}')
+  _transmit(gw.link, String(take!(io)))
+end
+
+struct _Pending end
 
 """
     send(gw, msg)
@@ -386,22 +415,18 @@ result is known to be a `Union{T,Nothing}`.
 """
 receive(gw::Gateway, timeout::Int=0) = receive(gw, msg->true, timeout)
 receive(gw::Gateway, filt, timeout=0) = _receive(gw, filt, timeout)
-receive(gw::Gateway, ::Type{T}, timeout=0) where T = _receive(gw, T, timeout)::Union{T,Nothing}
+receive(gw::Gateway, ::Type{T}, timeout=0) where T = _receive(gw, _TypeFilter{T}(), timeout)::Union{T,Nothing}
 
 const receive_counter = Threads.Atomic{Int}(0)
 
 function _receive(gw::Gateway, filt, timeout)
   receive_id = (receive_counter[] += 1)
-  maybe_msg = lock(gw.msgqueue_lock) do
+  found = lock(gw.msgqueue_lock) do
     _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
     for (idx, msg) ∈ pairs(gw.msgqueue)
-      if _matches(filt, msg)
-        return Some(popat!(gw.msgqueue, idx))
-      end
+      _matches(filt, msg) && return popat!(gw.msgqueue, idx)
     end
-    if timeout == 0
-      return Some(nothing)
-    end
+    timeout == 0 && return nothing
     if timeout > 0
       @async begin
         sleep(timeout/1e3)
@@ -421,14 +446,16 @@ function _receive(gw::Gateway, filt, timeout)
       end
     end
     push!(gw.tasks_waiting_for_msg, (current_task(), receive_id))
-    return nothing
+    _Pending()
   end
-  isnothing(maybe_msg) || return something(maybe_msg)
+  found isa _Pending || return found
   while true
     woken = wait()
-    isnothing(woken) && return nothing
+    woken === nothing && return nothing
     woken isa FjageError && throw(woken)
-    delivery_task, msg = woken
+    woken isa Tuple{Task,Message} || continue
+    delivery_task = woken[1]
+    msg = woken[2]
     matched = try
       _matches(filt, msg)
     catch

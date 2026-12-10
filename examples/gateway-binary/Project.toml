@@ -1,0 +1,6 @@
+[deps]
+Fjage = "e0fd600c-be67-11e9-1f90-d366689e4029"
+Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
+
+[sources]
+Fjage = {path = "../.."}

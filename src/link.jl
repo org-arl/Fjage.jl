@@ -34,7 +34,7 @@ function _open(link::Link)
   sock = try
     connect(link.host, link.port)
   catch ex
-    throw(ConnectionFailedError("cannot connect to $(link.host):$(link.port): $(sprint(showerror, ex))"))
+    throw(ConnectionFailedError("cannot connect to $(link.host):$(link.port): $(_describe(ex))"))
   end
   lock(link.lock) do
     link.sock = sock
@@ -84,7 +84,7 @@ end
 
 function _await(q::Query, timeout)
   timedout = FjageTimeoutError("no response from master container")
-  timer = timeout > 0 ? Timer(_ -> _answer(q, timedout), timeout / 1000) : nothing
+  timer = timeout > 0 ? _later(() -> _answer(q, timedout), timeout / 1000) : nothing
   try
     answer = lock(q.cond) do
       timeout == 0 && !q.done && return timedout
@@ -115,7 +115,7 @@ end
 # closed, or closes without an error.
 function _ask(link::Link, rq, timeout)
   id = _newid()
-  q = Query(JSON.json(merge!(JsonObject("id" => id), rq)))
+  q = Query(JSON.json((; id, rq...)))
   _post(link, id, q) || return nothing
   try
     _await(q, timeout)
@@ -144,7 +144,7 @@ end
 function _watch(gw)
   watch = _agents(gw)
   append!(watch, _subscriptions(gw))
-  JSON.json(JsonObject("action" => "wantsMessagesFor", "agentIDs" => watch))
+  JSON.json((; action="wantsMessagesFor", agentIDs=watch))
 end
 
 # update master container about changes to recipient watch list; not queued while
@@ -159,8 +159,8 @@ function _update_watch(gw)
 end
 
 # respond to master container
-function _respond(gw, rq, rsp)
-  _transmit(gw.link, JSON.json(merge!(JsonObject("id" => rq["id"], "inResponseTo" => rq["action"]), rsp)))
+function _respond(gw, id, action, rsp)
+  _transmit(gw.link, JSON.json((; id, inResponseTo=action, rsp...)))
 end
 
 # introduce ourselves on a new connection, then send everything that was waiting for one
@@ -169,7 +169,7 @@ function _handshake(gw)
   lock(link.lock) do
     link.state === :closed && return
     _write(link, "{\"alive\": true}")
-    _write(link, JSON.json(JsonObject("action" => "auth", "name" => name(gw))))
+    _write(link, JSON.json((; action="auth", name=name(gw))))
     _write(link, _watch(gw))
     while !isempty(link.outbox) && _write(link, first(link.outbox))
       popfirst!(link.outbox)
@@ -221,39 +221,63 @@ function _process(gw, s)
     isempty(s) || @warn "Failed to parse JSON: $s"
     return
   end
+  json isa JsonObject || return
   link = gw.link
-  q = haskey(json, "id") ? lock(() -> get(link.pending, json["id"], nothing), link.pendinglock) : nothing
+  id = get(json, "id", nothing)
+  q = id isa String ? lock(() -> get(link.pending, id, nothing), link.pendinglock) : nothing
+  action = get(json, "action", nothing)
   if q !== nothing
     _answer(q, json)
-  elseif haskey(json, "action")
-    action = json["action"]
-    if action == "agents"
-      at = _agents_types(gw)
-      _respond(gw, json, JsonObject("agentIDs" => first.(at), "agentTypes" => last.(at)))
-    elseif action == "agentForService"
-      alist = _agentsforservice(gw, json["service"])
-      _respond(gw, json, isempty(alist) ? JsonObject() : JsonObject("agentID" => first(alist)))
-    elseif action == "agentsForService"
-      _respond(gw, json, JsonObject("agentIDs" => _agentsforservice(gw, json["service"])))
-    elseif action == "services"
-      _respond(gw, json, JsonObject("services" => _services(gw)))
-    elseif action == "containsAgent"
-      _respond(gw, json, JsonObject("answer" => json["agentID"] ∈ _agents(gw)))
-    elseif action == "send"
-      rcpt = json["message"]["data"]["recipient"]
-      if rcpt ∈ _agents(gw) || rcpt ∈ _subscriptions(gw)
-        try
-          _deliver(gw, _inflate(json["message"]), json["relay"])
-        catch ex
-          @warn ex
-        end
-      end
+  elseif action isa String
+    if action == "send"
+      _incoming(gw, json)
     elseif action == "shutdown"
       _shutdown(gw)
+    elseif id isa String
+      _directory(gw, id, action, json)
     end
   elseif get(json, "alive", false) === true
     _transmit(link, "{\"alive\": true}")
     _alive(gw)
+  end
+end
+
+function _directory(gw, id, action, json)
+  if action == "agents"
+    at = _agents_types(gw)
+    _respond(gw, id, action, (; agentIDs=first.(at), agentTypes=last.(at)))
+  elseif action == "agentForService"
+    svc = get(json, "service", nothing)
+    alist = svc isa String ? _agentsforservice(gw, svc) : String[]
+    isempty(alist) ? _respond(gw, id, action, (;)) : _respond(gw, id, action, (; agentID=first(alist)))
+  elseif action == "agentsForService"
+    svc = get(json, "service", nothing)
+    _respond(gw, id, action, (; agentIDs=svc isa String ? _agentsforservice(gw, svc) : String[]))
+  elseif action == "services"
+    _respond(gw, id, action, (; services=_services(gw)))
+  elseif action == "containsAgent"
+    aid = get(json, "agentID", nothing)
+    _respond(gw, id, action, (; answer=aid isa String && aid ∈ _agents(gw)))
+  end
+end
+
+function _incoming(gw, json)
+  m = get(json, "message", nothing)
+  m isa JsonObject || return
+  data = get(m, "data", nothing)
+  data isa JsonObject || return
+  rcpt = get(data, "recipient", nothing)
+  rcpt isa String || return
+  (rcpt ∈ _agents(gw) || rcpt ∈ _subscriptions(gw)) || return
+  try
+    msg = _inflate(gw, m)
+    if msg isa Message
+      _deliver(gw, msg, get(json, "relay", false) === true)
+    else
+      @debug "Dropped message of unknown class"
+    end
+  catch ex
+    @warn "Failed to deliver message: $(_describe(ex))"
   end
 end
 
@@ -270,11 +294,11 @@ function _run(gw)
         try
           _process(gw, s)
         catch ex
-          showerror(stderr, ex, catch_backtrace())
+          @warn "Failed to process incoming JSON: $(_describe(ex))"
         end
       end
     catch ex
-      link.state === :closed || ex isa Base.IOError || showerror(stderr, ex, catch_backtrace())
+      link.state === :closed || ex isa Base.IOError || @warn "Connection failed: $(_describe(ex))"
     end
     close(link.sock)
     _reconnect(link) || break

@@ -195,17 +195,13 @@ function _messageclass_lookup(classname::AbstractString)
 end
 
 # helper function to see if a message matches a filter
-function _matches(filt, msg)
+function _matches(filt, @nospecialize(msg))
   (msg === nothing || filt === nothing) && return true
-  if filt isa Type
-    return msg isa filt
-  elseif typeof(filt) <: Message
-    return msg.inReplyTo == filt.messageID
-  elseif typeof(filt) <: AbstractString
-    return msg.inReplyTo == filt
-  elseif typeof(filt) <: Function
-    return Base.invokelatest(filt, msg)
-  end
+  msg isa Message || return false
+  filt isa Type && return msg isa filt
+  filt isa Message && return _inreplyto(msg) == _messageid(filt)
+  filt isa AbstractString && return _inreplyto(msg) == filt
+  filt isa Function && return Base.invokelatest(filt, msg)::Bool
   false
 end
 

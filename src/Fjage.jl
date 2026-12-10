@@ -44,14 +44,15 @@ include("aid.jl")
 include("msg.jl")
 include("const.jl")
 include("link.jl")
+include("codec.jl")
 include("gw.jl")
 include("container.jl")
 include("fsm.jl")
 include("coroutine_behavior.jl")
 
 function __init__()
-  _idrng[] = Xoshiro(rand(RandomDevice(), UInt64, 4)...)
-  registermessages()
+  r = rand(RandomDevice(), UInt64, 4)
+  _idrng[] = Xoshiro(r[1], r[2], r[3], r[4])
 end
 
 end

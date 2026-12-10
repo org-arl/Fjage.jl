@@ -24,19 +24,19 @@ Creates an AgentID for a named topic, optionally owned by an owner. AgentIDs tha
 associated with gateways/agents can be used directly in `send()` and `request()` calls.
 """
 topic(name::AbstractString) = AgentID(name, true)
-topic(aid::AgentID) = aid.istopic ? aid : AgentID(aid.name*"__ntf", true)
-topic(aid::AgentID, topic2::AbstractString) = AgentID(aid.name*"__"*topic2*"__ntf", true)
+topic(aid::AgentID) = getfield(aid, :istopic) ? aid : AgentID(getfield(aid, :name)*"__ntf", true)
+topic(aid::AgentID, topic2::AbstractString) = AgentID(getfield(aid, :name)*"__"*topic2*"__ntf", true)
 topic(owner, name::AbstractString) = AgentID(name, true, owner)
-topic(owner, aid::AgentID) = aid.istopic ? aid : AgentID(aid.name*"__ntf", true, owner)
-topic(owner, aid::AgentID, topic2::AbstractString) = AgentID(aid.name*"__"*topic2*"__ntf", true, owner)
+topic(owner, aid::AgentID) = getfield(aid, :istopic) ? aid : AgentID(getfield(aid, :name)*"__ntf", true, owner)
+topic(owner, aid::AgentID, topic2::AbstractString) = AgentID(getfield(aid, :name)*"__"*topic2*"__ntf", true, owner)
 
-name(aid::AgentID) = aid.name
-owner(aid::AgentID) = aid.owner
-istopic(aid::AgentID) = aid.istopic
+name(aid::AgentID) = getfield(aid, :name)
+owner(aid::AgentID) = getfield(aid, :owner)
+istopic(aid::AgentID) = getfield(aid, :istopic)
 
 # AgentIDs are equal irrespective of their owner if other fields are the same
-Base.:(==)(x::AgentID, y::AgentID) = x.name == y.name && x.istopic == y.istopic
-Base.hash(x::AgentID, h::UInt) = hash(x.name, hash(x.istopic, h))
+Base.:(==)(x::AgentID, y::AgentID) = getfield(x, :name) == getfield(y, :name) && getfield(x, :istopic) == getfield(y, :istopic)
+Base.hash(x::AgentID, h::UInt) = hash(getfield(x, :name), hash(getfield(x, :istopic), h))
 
 """
     send(aid, msg)
@@ -46,9 +46,9 @@ must be an "owned" agentID obtained from the `agent(gw, name)` function or retur
 `agentforservice(gw, service)` function.
 """
 function send(aid::AgentID, msg)
-  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+  getfield(aid, :owner) === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
   msg.recipient = aid
-  send(aid.owner, msg)
+  send(getfield(aid, :owner), msg)
 end
 
 """
@@ -64,13 +64,13 @@ If a message type `T` is specified, the result is known to be a `Union{T,Nothing
 `T` may be a union of message types. A response that is not of type `T` is discarded,
 and `nothing` is returned.
 """
-function request(aid::AgentID, msg, timeout=_timeout(aid.owner))
-  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+function request(aid::AgentID, msg, timeout=_timeout(getfield(aid, :owner)))
+  getfield(aid, :owner) === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
   msg.recipient = aid
-  request(aid.owner, msg, timeout)
+  request(getfield(aid, :owner), msg, timeout)
 end
 
-request(aid::AgentID, msg, ::Type{T}, timeout=_timeout(aid.owner)) where T = _expect(request(aid, msg, timeout), T)
+request(aid::AgentID, msg, ::Type{T}, timeout=_timeout(getfield(aid, :owner))) where T = _expect(request(aid, msg, timeout), T)
 
 _timeout(::Nothing) = timeout[]
 
@@ -85,21 +85,21 @@ function _peek(aid::AgentID, req)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", aid::AgentID)
-  if aid.owner !== nothing
+  if getfield(aid, :owner) !== nothing
     rsp = _peek(aid, ParameterReq())
     if rsp !== nothing
       println(io, rsp)
       return
     end
   end
-  print(io, aid.istopic ? "#"*aid.name : aid.name)
+  print(io, getfield(aid, :istopic) ? "#"*getfield(aid, :name) : getfield(aid, :name))
 end
 
 function Base.show(io::IO, aid::AgentID)
-  print(io, aid.istopic ? "#"*aid.name : aid.name)
+  print(io, getfield(aid, :istopic) ? "#"*getfield(aid, :name) : getfield(aid, :name))
 end
 
-JSON.lower(aid::AgentID) = aid.istopic ? "#"*aid.name : aid.name
+JSON.lower(aid::AgentID) = getfield(aid, :istopic) ? "#"*getfield(aid, :name) : getfield(aid, :name)
 
 """
     rsp = aid << msg
@@ -247,7 +247,7 @@ Base.setproperty!(iaid::_IndexedAgentID, p::Symbol, v) = Base.setproperty!(getfi
 
 function Base.show(io::IO, iaid::_IndexedAgentID)
   aid = getfield(iaid, :aid)
-  if aid.owner !== nothing
+  if getfield(aid, :owner) !== nothing
     rsp = _peek(aid, ParameterReq(index=getfield(iaid, :ndx)))
     if rsp !== nothing
       println(io, rsp)
