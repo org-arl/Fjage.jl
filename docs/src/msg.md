@@ -103,6 +103,13 @@ julia> classname(MyNtf())
 Incoming messages whose class is not registered are deserialized as a
 `GenericMessage` that retains the original class name.
 
+Each field of an incoming message is converted to the declared type of the field. A
+field that cannot be converted keeps its default value, and a warning is logged. A
+list in a field with no declared type, such as a field of a `GenericMessage`, becomes
+a vector of the type of its elements if they are all of one type, a `Vector{Float64}`
+if they are a mix of integers and floating point numbers, and a `Vector{Any}`
+otherwise.
+
 When strict typing is not required, one can use the dictionary-like
 `GenericMessage` message type:
 ```julia

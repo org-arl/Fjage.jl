@@ -211,27 +211,30 @@ function _expect(rsp, ::Type{T}) where T
   nothing
 end
 
-# check if T is Symbol or a Union type that includes Symbol
-function _is_symbol_type(T)
-  T === Symbol && return true
-  T isa Union && any(==(Symbol), Base.uniontypes(T))
+_is_symbol_type(::Type{T}) where T = Symbol <: T && T !== Any
+
+function _fromjson(::Type{T}, v) where T
+  v isa AbstractString && _is_symbol_type(T) && return Symbol(v)
+  v isa T && return v
+  _convert(Base.nonnothingtype(T), v)
 end
 
-# like Base.setproperty!, but does not throw an error if the property does not exist
-function trysetproperty!(s::Message, p::Symbol, v)
-  hasfield(typeof(s), p) || return s
-  ftype = fieldtype(typeof(s), p)
-  _is_symbol_type(ftype) && (v = Symbol(v))
-  Vector{UInt8} <: ftype  && v isa Vector{Int8} && (v = reinterpret(UInt8, v))
-  if v === nothing
-    ftype === Float32 && (v = NaN32)
-    ftype === Float64 && (v = NaN64)
-  end
+_convert(::Type{T}, v) where T = convert(T, v)
+_convert(::Type{AgentID}, v::AbstractString) = AgentID(v)
+_convert(::Type{T}, ::Nothing) where {T<:AbstractFloat} = T(NaN)
+_convert(::Type{Vector{T}}, v::AbstractVector) where T = T[_fromjson(T, x) for x ∈ v]
+
+for (U, S) ∈ ((UInt8, Int8), (UInt16, Int16), (UInt32, Int32), (UInt64, Int64))
+  @eval _convert(::Type{Vector{$U}}, v::Vector{$S}) = Vector{$U}(reinterpret($U, v))
+end
+
+function _setfield!(msg::Message, name::Symbol, ::Type{T}, v) where T
   try
-    setfield!(s, p, convert(ftype, v))
+    setfield!(msg, name, _fromjson(T, v))
   catch ex
-    @warn "Error setting field $p to $v: $ex"
+    @warn "Error setting field $name to $v: $ex"
   end
+  nothing
 end
 
 # immutable dictionary interface for Messages
@@ -355,7 +358,6 @@ function Base.setproperty!(s::GenericMessage, p::Symbol, v)
   end
 end
 
-trysetproperty!(s::GenericMessage, p::Symbol, v) = setproperty!(s, p, v)
 
 # dictionary interface for GenericMessages
 
