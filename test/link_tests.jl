@@ -197,6 +197,18 @@ end
   rsp = receive(gw, req.messageID, 2000)
   @test rsp isa Message
   @test rsp.inReplyTo == req.messageID
+  # a filter that throws fails its own receive, and the gateway keeps receiving
+  faulty = @async outcome(() -> receive(gw, msg -> error("bad filter"), 5000))
+  @test timedwait(() -> !isempty(gw.tasks_waiting_for_msg), 5.0) === :ok
+  req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
+  @test send(gw, req) == true
+  @test timedwait(() -> istaskdone(faulty), 5.0) === :ok
+  @test istaskdone(faulty) && fetch(faulty) isa ErrorException
+  @test receive(gw, req.messageID, 2000) isa Message
+  @test isempty(gw.tasks_waiting_for_msg)
+  req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
+  @test send(gw, req) == true
+  @test receive(gw, req.messageID, 2000) isa Message
   close(gw)
   close(server)
 end

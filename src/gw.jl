@@ -78,13 +78,20 @@ _isclosed(gw::Gateway) = gw.link.state === :closed
 
 function _deliver(gw::Gateway, msg::Message, relay::Bool)
   lock(gw.msgqueue_lock) do
-    for (idx, (task, _)) ∈ pairs(gw.tasks_waiting_for_msg)
+    waiting = gw.tasks_waiting_for_msg
+    idx = 1
+    while idx ≤ length(waiting)
       # Check if message matches the filter. This has to happen on the receiver
-      # task because this task may run in a different world age.
-      schedule(task, (current_task(), msg))
-      if wait()
-        deleteat!(gw.tasks_waiting_for_msg, idx)
-        return
+      # task because this task may run in a different world age. The receiver
+      # replies true if it took the message, false if it did not, and nothing
+      # if its filter threw and it has stopped waiting.
+      schedule(waiting[idx][1], (current_task(), msg))
+      taken = wait()
+      if taken === false
+        idx += 1
+      else
+        deleteat!(waiting, idx)
+        taken === true && return
       end
     end
     push!(gw.msgqueue, msg)
@@ -403,12 +410,14 @@ function _receive(gw::Gateway, filt, timeout)
     isnothing(woken) && return nothing
     woken isa FjageError && throw(woken)
     delivery_task, msg = woken
-    if _matches(filt, msg)
-      schedule(delivery_task, true)
-      return msg
-    else
-      schedule(delivery_task, false)
+    matched = try
+      _matches(filt, msg)
+    catch
+      schedule(delivery_task, nothing)
+      rethrow()
     end
+    schedule(delivery_task, matched)
+    matched && return msg
   end
 end
 
