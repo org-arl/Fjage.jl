@@ -1,0 +1,403 @@
+# tests for the connection contract of gateways and slave containers, run against a
+# stand-in master container written in Julia (no Java master needed)
+
+using Test
+using Fjage
+import Sockets
+
+const JSON = Fjage.JSON
+
+@agent struct LTAgent end
+
+# start a stand-in master container, and return its server socket and port. The
+# `handler(sock, json, n)` is called for each JSON line received on the n-th connection.
+function fakemaster(handler)
+  server = Sockets.listen(Sockets.IPv4(127, 0, 0, 1), 0)
+  port = Int(Sockets.getsockname(server)[2])
+  @async begin
+    n = 0
+    while isopen(server)
+      sock = try Sockets.accept(server) catch; break end
+      n += 1
+      serve(handler, sock, n)
+    end
+  end
+  server, port
+end
+
+function serve(handler, sock, n)
+  @async try
+    while isopen(sock) && !eof(sock)
+      line = readline(sock)
+      isempty(line) || handler(sock, JSON.parse(line), n)
+    end
+  catch
+  end
+end
+
+answer(sock, json, rsp) = println(sock, JSON.json(merge(Dict{String,Any}("id" => json["id"], "inResponseTo" => json["action"]), rsp)))
+
+isquery(json, action) = get(json, "action", nothing) == action && haskey(json, "id")
+issend(json) = get(json, "action", nothing) == "send"
+
+# send a message to the agent that sent the message in `json`, in reply to it
+function replyto(sock, json, clazz, data)
+  req = json["message"]["data"]
+  data = merge(Dict{String,Any}("msgID" => "reply-" * req["msgID"], "perf" => "INFORM", "sender" => req["recipient"],
+    "recipient" => req["sender"], "inReplyTo" => req["msgID"]), data)
+  println(sock, JSON.json(Dict("action" => "send", "relay" => false, "message" => Dict("clazz" => clazz, "data" => data))))
+end
+
+unusedport() = (s = Sockets.listen(Sockets.IPv4(127, 0, 0, 1), 0); p = Int(Sockets.getsockname(s)[2]); close(s); p)
+
+outcome(f) = try f() catch ex; ex end
+
+# say hello once on each connection, as a master container does, so that a slave
+# container starts its agents
+function greet(greeted, sock, json)
+  (haskey(json, "alive") && sock ∉ greeted) || return
+  push!(greeted, sock)
+  println(sock, "{\"alive\": true}")
+end
+
+@testset "error types" begin
+  for T ∈ (FjageTimeoutError, ParameterUnavailableError, GatewayClosedError, ConnectionFailedError,
+      ConnectionLostError, ProtocolError)
+    @test T <: FjageError
+    @test sprint(showerror, T("oops")) == "$(nameof(T)): oops"
+  end
+  @test FjageError <: Exception
+end
+
+@testset "Gateway first connection" begin
+  @test_throws ConnectionFailedError Gateway("127.0.0.1", unusedport())
+end
+
+@testset "Gateway directory queries" begin
+  server, port = fakemaster() do sock, json, n
+    isquery(json, "services") && answer(sock, json, Dict("services" => ["a", "b"]))
+    isquery(json, "agentForService") && answer(sock, json, Dict())
+  end
+  gw = Gateway("127.0.0.1", port; directory_timeout=300)
+  @test services(gw, 10000) == ["a", "b"]
+  @test agentforservice(gw, "nobody", 10000) === nothing
+  @test_throws FjageTimeoutError agents(gw, 200)
+  @test_throws FjageTimeoutError agents(gw, 0)
+  @test_throws FjageTimeoutError containsagent(gw, "x", 200)
+  @test_throws FjageTimeoutError agentsforservice(gw, "x", 200)
+  t = @elapsed @test_throws FjageTimeoutError agents(gw)
+  @test 0.25 < t < 2.0
+  Fjage.default_directory_timeout(gw, 100)
+  t = @elapsed @test_throws FjageTimeoutError agents(gw)
+  @test t < 0.25
+  close(gw)
+  close(server)
+end
+
+@testset "Gateway closed state" begin
+  server, port = fakemaster((sock, json, n) -> nothing)
+  gw = Gateway("127.0.0.1", port)
+  ntf = topic(gw, "news")
+  @test subscribe(gw, ntf) == true
+  waiting_receive = @async outcome(() -> receive(gw, -1))
+  waiting_query = @async outcome(() -> agents(gw, -1))
+  sleep(0.2)
+  close(gw)
+  @test fetch(waiting_receive) isa GatewayClosedError
+  @test fetch(waiting_query) isa GatewayClosedError
+  @test close(gw) === nothing
+  @test flush(gw) === nothing
+  @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="1+2")) == false
+  @test send(agent(gw, "shell"), ShellExecReq(command="1+2")) == false
+  @test subscribe(gw, ntf) == false
+  @test unsubscribe(gw, ntf) == false
+  @test_throws GatewayClosedError receive(gw)
+  @test_throws GatewayClosedError receive(gw, 100)
+  @test_throws GatewayClosedError request(gw, ShellExecReq(recipient=AgentID("shell"), command="1+2"))
+  @test_throws GatewayClosedError agent(gw, "shell") << ShellExecReq(command="1+2")
+  @test_throws GatewayClosedError agents(gw)
+  @test_throws GatewayClosedError services(gw)
+  @test_throws GatewayClosedError containsagent(gw, "shell")
+  @test_throws GatewayClosedError agentforservice(gw, "svc")
+  @test_throws GatewayClosedError agentsforservice(gw, "svc")
+  @test_throws GatewayClosedError get(agent(gw, "shell"), "language")
+  @test agent(gw, "shell").language === nothing
+  close(server)
+end
+
+@testset "Gateway connection lost without reconnect" begin
+  server, port = fakemaster() do sock, json, n
+    isquery(json, "agents") && close(sock)
+  end
+  gw = Gateway("127.0.0.1", port; reconnect=false)
+  waiting_receive = @async outcome(() -> receive(gw, -1))
+  sleep(0.2)
+  @test outcome(() -> agents(gw, -1)) isa ConnectionLostError
+  @test fetch(waiting_receive) isa ConnectionLostError
+  @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="1+2")) == false
+  @test_throws GatewayClosedError receive(gw)
+  close(server)
+end
+
+@testset "Gateway reconnection" begin
+  received = Channel{String}(100)
+  server, port = fakemaster() do sock, json, n
+    if n == 1
+      isquery(json, "agents") && close(sock)
+    else
+      isquery(json, "agents") && answer(sock, json, Dict("agentIDs" => ["a"]))
+      issend(json) && put!(received, json["message"]["data"]["command"])
+      issend(json) && json["message"]["data"]["command"] == "ask" && replyto(sock, json, "org.arl.fjage.Message", Dict())
+    end
+  end
+  gw = Gateway("127.0.0.1", port)
+  # a query that is waiting when the connection drops is sent again after reconnecting
+  t = @elapsed alist = agents(gw, 10000)
+  @test [a.name for a ∈ alist] == ["a"]
+  @test t < 9.0
+  # messages sent while reconnecting are queued, and sent in order after reconnecting
+  close(gw.link.sock)
+  @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="one")) == true
+  @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="two")) == true
+  rsp = request(gw, ShellExecReq(recipient=AgentID("shell"), command="ask"), 10000)
+  @test rsp isa Message
+  @test containsagent(gw, "a") == true
+  @test containsagent(gw, AgentID("a")) == true
+  @test containsagent(gw, "b") == false
+  @test [take!(received) for _ ∈ 1:3] == ["one", "two", "ask"]
+  # the outgoing queue is bounded, and drops the oldest messages
+  lock(gw.link.lock) do
+    gw.link.state = :reconnecting
+    @test_logs (:warn, r"queue full") for i ∈ 1:Fjage.MAX_QUEUE_LEN+2
+      send(gw, ShellExecReq(recipient=AgentID("shell"), command=string(i)))
+    end
+    @test length(gw.link.outbox) == Fjage.MAX_QUEUE_LEN
+    @test occursin("\"3\"", first(gw.link.outbox))
+  end
+  close(gw)
+  @test isempty(gw.link.outbox)
+  close(server)
+end
+
+@testset "Gateway messages" begin
+  sent = Channel{Any}(10)
+  server, port = fakemaster() do sock, json, n
+    issend(json) || return
+    put!(sent, json["message"])
+    replyto(sock, json, "org.arl.fjage.Message", Dict())
+  end
+  gw = Gateway("127.0.0.1", port; timeout=300)
+  # the gateway leaves sentAt for the container to fill in
+  req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
+  @test send(gw, req) == true
+  @test get(take!(sent)["data"], "sentAt", 0) == 0
+  @test req.sentAt == 0
+  # a message ID is a filter for responses to that message
+  @test receive(gw, "no-such-id", 200) === nothing
+  rsp = receive(gw, req.messageID, 2000)
+  @test rsp isa Message
+  @test rsp.inReplyTo == req.messageID
+  close(gw)
+  close(server)
+end
+
+@testset "Gateway default timeouts" begin
+  server, port = fakemaster((sock, json, n) -> nothing)
+  gw = Gateway("127.0.0.1", port; timeout=300)
+  shell = agent(gw, "shell")
+  t = @elapsed @test request(gw, ShellExecReq(recipient=shell, command="1+2")) === nothing
+  @test 0.25 < t < 0.9
+  t = @elapsed @test (shell << ShellExecReq(command="1+2")) === nothing
+  @test 0.25 < t < 0.9
+  t = @elapsed @test_throws FjageTimeoutError get(shell, "language")
+  @test 0.25 < t < 0.9
+  Fjage.default_timeout(gw, 100)
+  t = @elapsed @test request(shell, ShellExecReq(command="1+2")) === nothing
+  @test t < 0.25
+  @test request(gw, ShellExecReq(recipient=shell, command="1+2"), 0) === nothing
+  close(gw)
+  close(server)
+end
+
+@testset "AgentID parameters" begin
+  requests = Channel{Any}(10)
+  server, port = fakemaster() do sock, json, n
+    issend(json) || return
+    req = json["message"]["data"]
+    put!(requests, req)
+    rcpt = req["recipient"]
+    param = get(req, "param", nothing)
+    if rcpt == "odd"
+      replyto(sock, json, "org.arl.fjage.Message", Dict("perf" => "NOT_UNDERSTOOD"))
+    elseif rcpt == "silent"
+      nothing
+    elseif param === nothing
+      replyto(sock, json, "org.arl.fjage.param.ParameterRsp", Dict("param" => "my.Params.x", "value" => 1,
+        "values" => Dict("my.Params.y" => 2)))
+    elseif param == "x"
+      replyto(sock, json, "org.arl.fjage.param.ParameterRsp", Dict("param" => "my.Params.x",
+        "value" => get(req, "value", 1), "index" => get(req, "index", -1)))
+    elseif param == "my.Params.y"
+      replyto(sock, json, "org.arl.fjage.param.ParameterRsp", Dict("param" => "z", "values" => Dict("y" => 2)))
+    elseif param == "empty"
+      replyto(sock, json, "org.arl.fjage.param.ParameterRsp", Dict("param" => "my.Params.empty"))
+    elseif param == "clamped"
+      replyto(sock, json, "org.arl.fjage.param.ParameterRsp", Dict("param" => "clamped", "value" => 10))
+    else
+      replyto(sock, json, "org.arl.fjage.param.ParameterRsp", Dict())
+    end
+  end
+  gw = Gateway("127.0.0.1", port)
+  a = agent(gw, "a")
+  # get
+  @test get(a, "x") == 1
+  @test get(a, :x) == 1
+  @test get(a, "my.Params.y") == 2
+  @test get(a, "empty") === nothing
+  @test get(a) == Dict("my.Params.x" => 1, "my.Params.y" => 2)
+  @test get(a, nothing) == get(a)
+  @test_throws ParameterUnavailableError get(a, "missing")
+  @test_throws ProtocolError get(agent(gw, "odd"), "x")
+  @test_throws FjageTimeoutError get(agent(gw, "silent"), "x"; timeout=200)
+  @test_throws ArgumentError get(AgentID("a"), "x")
+  while isready(requests) take!(requests) end
+  @test get(a, "x"; index=3) == 1
+  @test take!(requests)["index"] == 3
+  # set!
+  @test set!(a, "x", 7) == 7
+  @test set!(a, "clamped", 27) == 10
+  @test_throws ParameterUnavailableError set!(a, "missing", 1)
+  @test_throws ProtocolError set!(agent(gw, "odd"), "x", 1)
+  @test_throws FjageTimeoutError set!(agent(gw, "silent"), "x", 1; timeout=200)
+  while isready(requests) take!(requests) end
+  @test_throws ArgumentError set!(a, nothing, 1)
+  @test !isready(requests)
+  @test set!(a, "x", 5; index=2) == 5
+  req = take!(requests)
+  @test req["index"] == 2
+  @test req["value"] == 5
+  # property access keeps returning nothing on errors
+  @test a.x == 1
+  @test a[3].x == 1
+  @test a.missing === nothing
+  @test agent(gw, "odd").x === nothing
+  @test_logs setproperty!(a, :x, 7)
+  @test_logs (:warn, r"a.clamped set to 10") setproperty!(a, :clamped, 27)
+  @test_logs (:warn, r"Unable to set a.missing") setproperty!(a, :missing, 1)
+  @test_logs (:warn, r"Unable to set odd.x") setproperty!(agent(gw, "odd"), :x, 1)
+  @test_throws ErrorException setproperty!(a, :name, "b")
+  # displaying an agentID does not throw
+  @test sprint(show, MIME"text/plain"(), agent(gw, "odd")) isa String
+  close(gw)
+  @test sprint(show, MIME"text/plain"(), a) == "a"
+  @test sprint(show, a[1]) == "a[1]"
+  close(server)
+end
+
+@testset "SlaveContainer first connection" begin
+  c = SlaveContainer("127.0.0.1", unusedport())
+  @test_throws ConnectionFailedError start(c)
+  @test !isrunning(c)
+end
+
+@testset "SlaveContainer queries" begin
+  greeted = Set{Sockets.TCPSocket}()
+  silent = Ref(false)
+  server, port = fakemaster() do sock, json, n
+    greet(greeted, sock, json)
+    isquery(json, "agentForService") && json["service"] == "svc" && answer(sock, json, Dict("agentID" => "remote"))
+    isquery(json, "agentForService") && json["service"] == "none" && answer(sock, json, Dict())
+    isquery(json, "agentsForService") && json["service"] == "svc" && answer(sock, json, Dict("agentIDs" => ["remote"]))
+    isquery(json, "agentsForService") && json["service"] == "none" && answer(sock, json, Dict())
+    isquery(json, "agents") && !silent[] && answer(sock, json, Dict("agentIDs" => ["remote", "local"]))
+  end
+  c = SlaveContainer("127.0.0.1", port)
+  a = LTAgent()
+  # a container that is not running answers from what it knows locally
+  add(c, "local", a)
+  @test agentforservice(a, "svc") === nothing
+  @test agentsforservice(a, "svc") == AgentID[]
+  @test ps(c) == [("local", string(LTAgent))]
+  @test canlocateagent(c, "remote") == false
+  start(c)
+  @test agentforservice(a, "svc") == AgentID("remote")
+  @test agentforservice(a, "none") === nothing
+  @test agentsforservice(a, "svc") == [AgentID("remote")]
+  @test agentsforservice(a, "none") == AgentID[]
+  @test canlocateagent(c, "remote") == true
+  @test canlocateagent(c, AgentID("remote")) == true
+  @test canlocateagent(c, "local") == true
+  @test canlocateagent(c, "nobody") == false
+  @test ps(c) == [("remote", ""), ("local", "")]
+  @test_throws ArgumentError add(c, "remote", LTAgent())
+  # queries that the master does not answer time out
+  Fjage.default_directory_timeout(c, 300)
+  silent[] = true
+  @test_throws FjageTimeoutError agentforservice(a, "silent", 200)
+  @test_throws FjageTimeoutError agentsforservice(a, "silent", 200)
+  @test_throws FjageTimeoutError canlocateagent(c, "silent", 200)
+  t = @elapsed @test_throws FjageTimeoutError agentforservice(a, "silent")
+  @test 0.25 < t < 2.0
+  @test_throws FjageTimeoutError add(c, "silent", LTAgent())
+  @test !containsagent(c, "silent")
+  Fjage.default_directory_timeout(c, 100)
+  t = @elapsed @test_throws FjageTimeoutError agentsforservice(a, "silent")
+  @test t < 0.25
+  # queries waiting at shutdown end quietly
+  waiting = [
+    Threads.@spawn(outcome(() -> agentforservice(a, "silent", -1))),
+    Threads.@spawn(outcome(() -> agentsforservice(a, "silent", -1))),
+    Threads.@spawn(outcome(() -> canlocateagent(c, "silent", -1)))
+  ]
+  sleep(0.2)
+  shutdown(c)
+  @test fetch(waiting[1]) === nothing
+  @test fetch(waiting[2]) == AgentID[]
+  @test fetch(waiting[3]) == false
+  @test ps(c) == []
+  close(server)
+end
+
+@testset "SlaveContainer reconnection" begin
+  received = Channel{String}(100)
+  greeted = Set{Sockets.TCPSocket}()
+  server, port = fakemaster() do sock, json, n
+    greet(greeted, sock, json)
+    if n == 1
+      isquery(json, "agentForService") && close(sock)
+    else
+      isquery(json, "agentForService") && answer(sock, json, Dict("agentID" => "remote"))
+      issend(json) && put!(received, json["message"]["data"]["command"])
+    end
+  end
+  c = SlaveContainer("127.0.0.1", port)
+  a = LTAgent()
+  add(c, "local", a)
+  start(c)
+  # a query that is waiting when the connection drops is sent again after reconnecting
+  @test agentforservice(a, "svc", 10000) == AgentID("remote")
+  # messages sent while reconnecting are queued
+  close(c.link.sock)
+  @test send(a, ShellExecReq(recipient=AgentID("remote"), command="one")) == true
+  @test send(a, ShellExecReq(recipient=AgentID("remote"), command="two")) == true
+  @test timedwait(() -> isready(received), 10.0) === :ok
+  @test [take!(received) for _ ∈ 1:2] == ["one", "two"]
+  shutdown(c)
+  @test send(a, ShellExecReq(recipient=AgentID("remote"), command="three")) == false
+  close(server)
+end
+
+@testset "SlaveContainer connection lost without reconnect" begin
+  greeted = Set{Sockets.TCPSocket}()
+  server, port = fakemaster() do sock, json, n
+    greet(greeted, sock, json)
+    isquery(json, "agentForService") && close(sock)
+  end
+  c = SlaveContainer("127.0.0.1", port; reconnect=false)
+  a = LTAgent()
+  add(c, "local", a)
+  start(c)
+  @test agentforservice(a, "svc", -1) === nothing
+  @test timedwait(() -> !isrunning(c), 5.0) === :ok
+  close(server)
+end

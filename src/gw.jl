@@ -1,42 +1,45 @@
 export Gateway, agent, topic, agentforservice, agentsforservice
 export subscribe, unsubscribe, send, receive, request
 
-const JsonObject = JSON.Object{String,Any}
-
 """
-    gw = Gateway([name,] host, port)
+    gw = Gateway([name,] host, port; reconnect=true, timeout, directory_timeout)
 
 Open a new TCP/IP gateway to communicate with fjåge agents from Julia.
+
+A single attempt is made to connect to the master container, and a
+`ConnectionFailedError` is thrown if it fails. If `reconnect` is `true`, the gateway
+reconnects automatically when an established connection is lost. While it is
+reconnecting, outgoing messages are queued, and calls waiting for a response keep
+waiting until their timeout.
+
+`timeout` is the default timeout in milliseconds for requests and parameter access,
+and `directory_timeout` is the default timeout for directory queries such as
+`agentforservice()`. They default to the values set by `default_timeout()` and
+`default_directory_timeout()`.
 """
 struct Gateway
   agentID::AgentID
-  sock::Ref{TCPSocket}
+  link::Link
   subscriptions::Set{String}
-  pending::Dict{String,Channel{JsonObject}}
   msgqueue::Vector{Message}
   tasks_waiting_for_msg::Vector{Tuple{Task,Int}}
   msgqueue_lock::ReentrantLock # Protects both msgqueue and tasks_waiting_for_msg
-  host::String
-  port::Int
-  reconnect::Ref{Bool}
-  function Gateway(name::AbstractString, host, port::Int; reconnect=true)
-    startswith(name, "gateway-") || (name = "gateway-" * name)  # spec: gateway agent names are prefixed "gateway-"
-    gw = new(
-      AgentID(name, false),
-      Ref(connect(host, port)),
-      Set{String}(),
-      Dict{String,Channel{JsonObject}}(),
-      Message[],
-      Tuple{Task,Int}[],
-      ReentrantLock(),
-      string(host), port, Ref(reconnect)
-    )
+  timeout::Base.RefValue{Int}
+  directory_timeout::Base.RefValue{Int}
+  function Gateway(name::AbstractString, host, port::Int; reconnect=true, timeout=Fjage.timeout[],
+      directory_timeout=Fjage.directory_timeout[]
+  )
+    startswith(name, "gateway-") || (name = "gateway-" * name)
+    link = Link(host, port, reconnect)
+    _open(link)
+    gw = new(AgentID(name, false), link, Set{String}(), Message[], Tuple{Task,Int}[], ReentrantLock(),
+      Ref{Int}(timeout), Ref{Int}(directory_timeout))
     @async _run(gw)
     gw
   end
 end
 
-Gateway(host, port::Int; reconnect=true) = Gateway("gateway-" * string(uuid1()), host, port; reconnect=reconnect)
+Gateway(host, port::Int; kwargs...) = Gateway("gateway-" * string(uuid1()), host, port; kwargs...)
 
 Base.show(io::IO, gw::Gateway) = print(io, gw.agentID.name)
 
@@ -47,68 +50,31 @@ Get the name of the gateway.
 """
 name(gw::Gateway) = gw.agentID.name
 
-function _println(sock, s)
-  sock === nothing && return
-  @debug ">> $s"
-  try
-    println(sock, s)
-  catch
-    @warn "Connection lost..."
-    close(sock)
-  end
-end
+"""
+    default_timeout(gw::Gateway, millis)
 
-# respond to master container
-function _respond(gw, rq, rsp)
-  s = JSON.json(merge!(JsonObject("id" => rq["id"], "inResponseTo" => rq["action"]), rsp))
-  _println(gw.sock[], s)
-end
+Set the default timeout for requests and parameter access through the gateway.
+"""
+default_timeout(gw::Gateway, millis) = (gw.timeout[] = millis)
 
-# ask master container a question, and wait for reply
-# 2-arg: blocks indefinitely; used by SlaveContainer (container.jl). Left untouched.
-function _ask(gw, rq)
-  id = string(uuid4())
-  s = JSON.json(merge!(JsonObject("id" => id), rq))
-  ch = Channel{JsonObject}(1)
-  gw.pending[id] = ch
-  try
-    _println(gw.sock[], s)
-    return take!(ch)
-  finally
-    delete!(gw.pending, id)
-  end
-end
+"""
+    default_directory_timeout(gw::Gateway, millis)
 
-# 3-arg: bounded/timeout variant; used only by the Gateway discovery methods below.
-# timeout (ms): < 0 blocks forever, 0 is non-blocking, otherwise waits up to timeout
-# and returns an empty JsonObject() on timeout (interpreted as "not found").
-function _ask(gw, rq, timeout)
-  timeout < 0 && return _ask(gw, rq)   # block forever (delegates to the 2-arg method)
-  id = string(uuid4())
-  s = JSON.json(merge!(JsonObject("id" => id), rq))
-  ch = Channel{JsonObject}(1)
-  gw.pending[id] = ch
-  try
-    _println(gw.sock[], s)
-    timeout == 0 && return isready(ch) ? take!(ch) : JsonObject()
-    # _run() is the sole producer into ch and this is the sole consumer, so there is
-    # no producer race: we only ever read (isready) or take!, never put!/close ch. If
-    # the reply lands after we give up, it harmlessly fills the (then-abandoned)
-    # channel, and the finally-delete! makes _run() ignore any later reply for this id.
-    timedwait(() -> isready(ch), timeout / 1e3; pollint=0.001) === :ok ? take!(ch) : JsonObject()
-  finally
-    delete!(gw.pending, id)
-  end
-end
+Set the default timeout for directory queries through the gateway.
+"""
+default_directory_timeout(gw::Gateway, millis) = (gw.directory_timeout[] = millis)
+
+_timeout(gw::Gateway) = gw.timeout[]
 
 _agents(gw::Gateway) = [gw.agentID.name]
 _agents_types(gw::Gateway) = [(gw.agentID.name, "Gateway")]
 _subscriptions(gw::Gateway) = gw.subscriptions
 _services(gw::Gateway) = String[]
 _agentsforservice(gw::Gateway, svc) = String[]
-_onclose(gw::Gateway) = gw.sock[] === nothing || close(gw.sock[])
+_onclose(gw::Gateway) = _close(gw, ConnectionLostError("connection to master container lost"))
 _shutdown(gw::Gateway) = close(gw)
 _alive(gw::Gateway) = nothing
+_isclosed(gw::Gateway) = gw.link.state === :closed
 
 function _deliver(gw::Gateway, msg::Message, relay::Bool)
   lock(gw.msgqueue_lock) do
@@ -126,157 +92,118 @@ function _deliver(gw::Gateway, msg::Message, relay::Bool)
   end
 end
 
-# update master container about changes to recipient watch list
-function _update_watch(gw)
-  watch = _agents(gw)
-  append!(watch, _subscriptions(gw))
-  s = JSON.json(JsonObject(
-    "action" => "wantsMessagesFor",
-    "agentIDs" => watch
-  ))
-  _println(gw.sock[], s)
+function _query(gw::Gateway, rq, timeout)
+  rsp = _ask(gw.link, rq, timeout)
+  rsp === nothing && throw(GatewayClosedError("gateway is closed"))
+  rsp
 end
 
-# task monitoring incoming JSON messages from master container
-function _run(gw)
-  while true
-    try
-      _println(gw.sock[], "{\"alive\": true}")
-      _println(gw.sock[], "{\"action\": \"auth\", \"name\": \"$(name(gw))\"}")
-      _update_watch(gw)
-      # readline returns "" forever once the peer has closed, so stop at end of stream
-      while isopen(gw.sock[]) && !eof(gw.sock[])
-        s = strip(readline(gw.sock[]))
-        @debug "<< $s"
-        json = try
-          JSON.parse(s)
-        catch
-          length(s) == 0 || @warn "Failed to parse JSON: $s"
-          continue
-        end
-        if haskey(json, "id") && haskey(gw.pending, json["id"])
-          put!(gw.pending[json["id"]], json)
-        elseif haskey(json, "action")
-          if json["action"] == "agents"
-            at = _agents_types(gw)
-            _respond(gw, json, JsonObject("agentIDs" => first.(at), "agentTypes" => last.(at)))
-          elseif json["action"] == "agentForService"
-            alist = _agentsforservice(gw, json["service"])
-            if length(alist) > 0
-              _respond(gw, json, JsonObject("agentID" => first(alist)))
-            else
-              _respond(gw, json, JsonObject())
-            end
-          elseif json["action"] == "agentsForService"
-            alist = _agentsforservice(gw, json["service"])
-            _respond(gw, json, JsonObject("agentIDs" => alist))
-          elseif json["action"] == "services"
-            _respond(gw, json, JsonObject("services" => _services(gw)))
-          elseif json["action"] == "containsAgent"
-            ans = (json["agentID"] ∈ _agents(gw))
-            _respond(gw, json, JsonObject("answer" => ans))
-          elseif json["action"] == "send"
-            rcpt = json["message"]["data"]["recipient"]
-            if rcpt ∈ _agents(gw) || rcpt ∈ _subscriptions(gw)
-              try
-                msg = _inflate(json["message"])
-                _deliver(gw, msg, json["relay"])
-              catch ex
-                @warn ex
-              end
-            end
-          elseif json["action"] == "shutdown"
-            _shutdown(gw)
-          end
-        elseif haskey(json, "alive") && json["alive"]
-          _println(gw.sock[], "{\"alive\": true}")
-          _alive(gw)
-        end
-      end
-      close(gw.sock[])    # the peer closed the connection; closing lets the reconnect loop run
-    catch ex
-      if !(ex isa ErrorException && startswith(ex.msg, "Unexpected end of input"))
-        showerror(stderr, ex, catch_backtrace())
-      end
+function _close(gw::Gateway, err)
+  _shut(gw.link, err) || return
+  lock(gw.msgqueue_lock) do
+    for (task, _) ∈ gw.tasks_waiting_for_msg
+      schedule(task, err)
     end
-    gw.reconnect[] || break
-    while gw.reconnect[] && !isopen(gw.sock[])
-      @info "Reconnecting..."
-      try
-        gw.sock[] = connect(gw.host, gw.port)
-        @info "Reconnected"
-      catch
-        sleep(1.0)
-      end
-    end
+    empty!(gw.tasks_waiting_for_msg)
   end
-  _onclose(gw)
+  nothing
 end
 
 AgentID(gw::Gateway) = gw.agentID
 agent(gw::Gateway, name::AbstractString) = AgentID(name, false, gw)
 
-"Find an agent that provides a named service."
-function agentforservice(gw::Gateway, svc::AbstractString, timeout=6000)
-  rq = JsonObject("action" => "agentForService", "service" => svc)
-  rsp = _ask(gw, rq, timeout)
+"""
+    agentforservice(gw, svc[, timeout])
+
+Find an agent that provides a named service. Returns `nothing` if no agent provides
+the service. Throws `FjageTimeoutError` if the master container does not respond
+within `timeout` milliseconds.
+"""
+function agentforservice(gw::Gateway, svc::AbstractString, timeout=gw.directory_timeout[])
+  rsp = _query(gw, JsonObject("action" => "agentForService", "service" => svc), timeout)
   haskey(rsp, "agentID") ? AgentID(rsp["agentID"], false, gw) : nothing
 end
 
-"Find all agents that provide a named service."
-function agentsforservice(gw::Gateway, svc::AbstractString, timeout=6000)
-  rq = JsonObject("action" => "agentsForService", "service" => svc)
-  rsp = _ask(gw, rq, timeout)
+"""
+    agentsforservice(gw, svc[, timeout])
+
+Find all agents that provide a named service. Throws `FjageTimeoutError` if the master
+container does not respond within `timeout` milliseconds.
+"""
+function agentsforservice(gw::Gateway, svc::AbstractString, timeout=gw.directory_timeout[])
+  rsp = _query(gw, JsonObject("action" => "agentsForService", "service" => svc), timeout)
   haskey(rsp, "agentIDs") ? [AgentID(a, false, gw) for a ∈ rsp["agentIDs"]] : AgentID[]
 end
 
-"Find all agents running on the master container."
-function agents(gw::Gateway, timeout=6000)
-  rq = JsonObject("action" => "agents")
-  rsp = _ask(gw, rq, timeout)
+"""
+    agents(gw[, timeout])
+
+Find all agents running on the master container. Throws `FjageTimeoutError` if the
+master container does not respond within `timeout` milliseconds.
+"""
+function agents(gw::Gateway, timeout=gw.directory_timeout[])
+  rsp = _query(gw, JsonObject("action" => "agents"), timeout)
   haskey(rsp, "agentIDs") ? [AgentID(a, false, gw) for a ∈ rsp["agentIDs"]] : AgentID[]
 end
 
-"Check if an agent is running on the master container."
-containsagent(gw::Gateway, aid::AgentID, timeout=6000) = containsagent(gw, aid.name, timeout)
-function containsagent(gw::Gateway, aid::AbstractString, timeout=6000)
-  rq = JsonObject("action" => "containsAgent", "agentID" => aid)
-  rsp = _ask(gw, rq, timeout)
-  haskey(rsp, "answer") ? rsp["answer"]::Bool : false
+"""
+    containsagent(gw, aid[, timeout])
+
+Check if an agent is visible through the gateway. This includes agents running on the
+master container, and on any container connected to it. Throws `FjageTimeoutError` if
+the master container does not respond within `timeout` milliseconds.
+"""
+containsagent(gw::Gateway, aid::AgentID, timeout=gw.directory_timeout[]) = containsagent(gw, aid.name, timeout)
+
+function containsagent(gw::Gateway, aid::AbstractString, timeout=gw.directory_timeout[])
+  rsp = _query(gw, JsonObject("action" => "agents"), timeout)
+  aid ∈ get(rsp, "agentIDs", ())
 end
 
-"Find all services available on the master container."
-function services(gw::Gateway, timeout=6000)
-  rq = JsonObject("action" => "services")
-  rsp = _ask(gw, rq, timeout)
+"""
+    services(gw[, timeout])
+
+Find all services available on the master container. Throws `FjageTimeoutError` if
+the master container does not respond within `timeout` milliseconds.
+"""
+function services(gw::Gateway, timeout=gw.directory_timeout[])
+  rsp = _query(gw, JsonObject("action" => "services"), timeout)
   haskey(rsp, "services") ? Vector{String}(rsp["services"]) : String[]
 end
 
-"Subscribe to receive all messages sent to the given topic."
+"""
+    subscribe(gw, topic)
+
+Subscribe to receive all messages sent to the given topic. Returns `false` if the
+gateway is closed.
+"""
 function subscribe(gw::Gateway, aid::AgentID)
+  _isclosed(gw) && return false
   push!(gw.subscriptions, string(topic(gw, aid)))
   _update_watch(gw)
-  true
 end
 
-"Unsubscribe from receiving messages sent to the given topic."
+"""
+    unsubscribe(gw, topic)
+
+Unsubscribe from receiving messages sent to the given topic. Returns `false` if the
+gateway is closed, or was not subscribed to the topic.
+"""
 function unsubscribe(gw::Gateway, aid::AgentID)
+  _isclosed(gw) && return false
   k = string(topic(gw, aid))
-  if k ∈ gw.subscriptions
-    delete!(gw.subscriptions, k)
-    _update_watch(gw)
-    return true
-  end
-  false
+  k ∈ gw.subscriptions || return false
+  delete!(gw.subscriptions, k)
+  _update_watch(gw)
 end
 
-"Close a gateway connection to the master container."
-function Base.close(gw::Gateway)
-  gw.reconnect[] = false
-  _println(gw.sock[], "{\"alive\": false}")
-  gw.sock[] === nothing || close(gw.sock[])
-  nothing
-end
+"""
+    close(gw)
+
+Close a gateway connection to the master container. Calls waiting on the gateway
+fail with `GatewayClosedError`. Closing a closed gateway does nothing.
+"""
+Base.close(gw::Gateway) = _close(gw, GatewayClosedError("gateway closed"))
 
 # encodes Julia arrays as Base64 representation
 _array(v::AbstractArray{T}) where {T <: Union{Int8,UInt8}} = JsonObject(
@@ -393,12 +320,12 @@ end
     send(gw, msg)
 
 Send a message via the gateway to the specified agent. The `recipient` field of the message must be
-populated with an agentID.
+populated with an agentID. Returns `true` if the message is accepted for transmission,
+which includes being queued while the gateway is reconnecting, and `false` if the
+gateway is closed.
 """
 function send(gw::Gateway, msg)
-  isopen(gw.sock[]) || return false
   msg.sender = gw.agentID
-  msg.sentAt = Dates.value(now())
   clazz, data = _prepare(msg)
   json = JSON.json(JsonObject(
     "action" => "send",
@@ -408,8 +335,7 @@ function send(gw::Gateway, msg)
       "data" => data
     )
   ))
-  _println(gw.sock[], json)
-  true
+  _transmit(gw.link, json)
 end
 
 """
@@ -417,14 +343,17 @@ end
 
 Receive an incoming message from other agents or topics. Timeout is specified in
 milliseconds. If no timeout is specified, the call is non-blocking. If a negative timeout
-is specified, the call is blocking until a message is available.
+is specified, the call is blocking until a message is available. Returns `nothing` if
+no message arrives within the timeout. Throws `GatewayClosedError` if the gateway is
+closed, or closes while waiting.
 
 If a `filter` is specified, only messages matching the filter are retrieved. A filter
-may be a message type, a message or a function. If it is a message type, only messages
-of that type or a subtype are retrieved. If it is a message, any message whose `inReplyTo`
-field is set to the `msgID` of the specified message is retrieved. If it is a function,
-it must take in a message and return `true` or `false`. A message for which it returns
-`true` is retrieved.
+may be a message type, a message, a message ID or a function. If it is a message type,
+only messages of that type or a subtype are retrieved. If it is a message, any message
+whose `inReplyTo` field is set to the `msgID` of the specified message is retrieved. If
+it is a message ID (a string), any message whose `inReplyTo` field is set to it is
+retrieved. If it is a function, it must take in a message and return `true` or `false`.
+A message for which it returns `true` is retrieved.
 """
 receive(gw::Gateway, timeout::Int=0) = receive(gw, msg->true, timeout)
 
@@ -433,6 +362,7 @@ const receive_counter = Threads.Atomic{Int}(0)
 function receive(gw::Gateway, filt, timeout=0)
   receive_id = (receive_counter[] += 1)
   maybe_msg = lock(gw.msgqueue_lock) do
+    _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
     for (idx, msg) ∈ pairs(gw.msgqueue)
       if _matches(filt, msg)
         return Some(popat!(gw.msgqueue, idx))
@@ -464,9 +394,10 @@ function receive(gw::Gateway, filt, timeout=0)
   end
   isnothing(maybe_msg) || return something(maybe_msg)
   while true
-    maybe_task_and_msg = wait()
-    isnothing(maybe_task_and_msg) && return nothing
-    delivery_task, msg = maybe_task_and_msg
+    woken = wait()
+    isnothing(woken) && return nothing
+    woken isa FjageError && throw(woken)
+    delivery_task, msg = woken
     if _matches(filt, msg)
       schedule(delivery_task, true)
       return msg
@@ -481,14 +412,20 @@ end
 
 Send a request via the gateway to the specified agent, and wait for a response. The response is returned.
 The `recipient` field of the request message (`msg`) must be populated with an agentID. The timeout
-is specified in milliseconds, and defaults to 1 second if unspecified.
+is specified in milliseconds, and defaults to the gateway's default timeout (1 second
+unless configured). Returns `nothing` if no response arrives within the timeout. Throws
+`GatewayClosedError` if the gateway is closed, or closes while waiting.
 """
-function request(gw::Gateway, msg, timeout=1000)
-  send(gw, msg) || return nothing
+function request(gw::Gateway, msg, timeout=gw.timeout[])
+  send(gw, msg) || throw(GatewayClosedError("gateway is closed"))
   receive(gw, msg, timeout)
 end
 
-"Flush the incoming message queue."
+"""
+    flush(gw)
+
+Flush the incoming message queue.
+"""
 function Base.flush(gw::Gateway)
   lock(gw.msgqueue_lock) do
     empty!(gw.msgqueue)
