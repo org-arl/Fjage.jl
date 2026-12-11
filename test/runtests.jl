@@ -366,6 +366,15 @@ end
 
 include("container_tests.jl")
 
+@states COROUTINE_TEST_IDLE
+
+@fsm struct CoroutineTestFSM
+  initialstate = COROUTINE_TEST_IDLE
+  events::Int = 0
+end
+
+Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event) = (b.events += 1)
+
 @testset "CoroutineBehavior" begin
 
   c = Container()
@@ -419,6 +428,61 @@ include("container_tests.jl")
     add(a, OneShotBehavior((a,b) -> t1 = currenttimemillis(a)))
     sleep(0.5 + dt*1e-3)
     @test t1 - t0 > dt
+  end
+
+  @testset "trigger" begin
+    # test that a CoroutineBehavior can trigger an FSM event without blocking forever
+    fsm = CoroutineTestFSM()
+    add(a, fsm)
+    result = Channel{Symbol}(1)
+    b = CoroutineBehavior() do a, b
+      delay(b, 100)
+      trigger!(fsm, :event)
+      put!(result, :triggered)
+    end
+    add(a, b)
+    timedwait(() -> isready(result), 5.0)
+    @test isready(result)
+    @test fsm.events == 1
+    @test done(b)
+    stop(fsm)
+  end
+
+  @testset "finally" begin
+    # test that finally blocks run when a CoroutineBehavior is stopped during a delay
+    started = Channel{Nothing}(1)
+    cleaned = Channel{Nothing}(1)
+    flag = false
+    b = CoroutineBehavior() do a, b
+      try
+        put!(started, nothing)
+        delay(b, 10000)
+        flag = true
+      finally
+        put!(cleaned, nothing)
+      end
+    end
+    add(a, b)
+    timedwait(() -> isready(started), 5.0)
+    stop(b)
+    timedwait(() -> isready(cleaned) && !(b in a._behaviors), 5.0)
+    @test isready(cleaned)
+    @test !flag
+    @test done(b)
+    @test !(b in a._behaviors)
+    @test trylock(a._lock)
+    unlock(a._lock)
+  end
+
+  @testset "wrong task" begin
+    # test that delay throws when called from outside the behavior's action
+    b = CoroutineBehavior((a, b) -> delay(b, 1000))
+    @test_throws ArgumentError delay(b, 100)
+    add(a, b)
+    timedwait(() -> isblocked(b), 5.0)
+    @test_throws ArgumentError delay(b, 100)
+    @test fetch(@async try delay(b, 100) catch ex; ex end) isa ArgumentError
+    stop(b)
   end
 
 end
