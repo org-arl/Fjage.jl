@@ -84,6 +84,16 @@ Fjage.params(::CTFaultyAgent) = ["level" => :level, "broken" => :broken]
 Fjage.set(a::CTFaultyAgent, ::Val{:level}, v) = v < 0 ? error("negative level") : (a.level = v)
 Fjage.get(a::CTFaultyAgent, ::Val{:broken}) = error("broken getter")
 
+@agent struct CTSetterAgent
+  speed::Float64 = 1500.0
+  mode::String = ""
+end
+
+Fjage.params(::CTSetterAgent) = ["speed" => :speed, "mode" => :mode]
+Fjage.set(a::CTSetterAgent, ::Val{:speed}, v::Float64) = v < 1000 ? error("speed too low") : (a.speed = v)
+Fjage.set(a::CTSetterAgent, ::Val{:mode}, v::Int) = (a.mode = "mode $v")
+Fjage.set(a::CTSetterAgent, ::Val{:mode}, v::String) = (a.mode = v)
+
 function ctparam(from::Agent; kwargs...)
   request(from, ParameterReq(; recipient=AgentID("params"), kwargs...), 5000)
 end
@@ -496,6 +506,35 @@ end
     @test rsp !== nothing
     @test length(logger.logs) == 1
     @test occursin("broken getter", logger.logs[1].message)
+    shutdown(c)
+  end
+end
+
+@testset "typed setters" begin
+  logger = Test.TestLogger(min_level=Base.CoreLogging.Warn)
+  Base.CoreLogging.with_logger(logger) do
+    c = Container()
+    start(c)
+    a = CTSetterAgent()
+    client = CTAgent()
+    add(c, "params", a)
+    add(c, "client", client)
+    rsp = ctparam(client; param="speed", value=1600)
+    @test rsp.value === 1600.0
+    @test isempty(logger.logs)
+    for value ∈ (330.0, 330)
+      rsp = ctparam(client; param="speed", value)
+      @test rsp.value === 1600.0
+      @test a.speed === 1600.0
+      @test length(logger.logs) == 1
+      @test occursin("speed too low", logger.logs[1].message)
+      empty!(logger.logs)
+    end
+    @test ctparam(client; param="mode", value=2).value == "mode 2"
+    @test ctparam(client; param="mode", value="fast").value == "fast"
+    @test ctparam(client; param="mode", value=3.0).value == "mode 3"
+    @test ctparam(client; param="mode", value=3.5).value == "mode 3"
+    @test isempty(logger.logs)
     shutdown(c)
   end
 end
