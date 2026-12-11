@@ -2,29 +2,22 @@ using Fjage
 using Sockets
 using BenchmarkTools
 
-function dead_gateway()
-    # Dirty hack to create a Gateway object without starting a master container
-    t = @async begin
-        server = listen(2001)
-        try
-            socket = accept(server)
-            try
-                println(socket, "{\"action\":\"shutdown\"}")
-                for _ in 1:4
-                    readline(socket)
-                end
-            finally
-                close(socket)
-            end
-        finally
-            close(server)
+function idle_gateway()
+    # A Gateway connected to a stand-in master container that never sends anything
+    server = listen(IPv4(127, 0, 0, 1), 0)
+    port = Int(getsockname(server)[2])
+    @async begin
+        socket = accept(server)
+        close(server)
+        while !eof(socket)
+            readline(socket)
         end
     end
-    return Gateway("127.0.0.1", 2001, reconnect=false)
+    return Gateway("127.0.0.1", port, reconnect=false)
 end
 
 function benchmark_gateway_send_receive()
-    gw = dead_gateway()
+    gw = idle_gateway()
     @benchmark begin
         Fjage._deliver($gw, $(GenericMessage()), false)
         @assert !isnothing(receive($gw))
@@ -40,7 +33,7 @@ CountFilter(target) = CountFilter(target, 0)
 (filter::CountFilter)(_) = (filter.counter += 1) == filter.target
 
 function benchmark_gateway_send_receive_full_queue()
-    gw = dead_gateway()
+    gw = idle_gateway()
     for _ in 1:Fjage.MAX_QUEUE_LEN
         Fjage._deliver(gw, GenericMessage(), false)
     end
@@ -55,14 +48,14 @@ end
 
 function benchmark_gateway_receive_send(n_receivers::Integer = 1)
     @assert n_receivers > 0
-    gw = dead_gateway()
+    gw = idle_gateway()
     done = Threads.Atomic{Bool}(false)
     @sync try
         cond = Threads.Event(true)
         for _ = 1:n_receivers-1
-            @async receive(gw, msg->false, BLOCKING)
+            @async until_closed(() -> receive(gw, msg->false, BLOCKING))
         end
-        @async begin
+        @async until_closed() do
             while !done[]
                 @assert !isnothing(receive(gw, BLOCKING)) || done[]
                 notify(cond)
@@ -76,10 +69,16 @@ function benchmark_gateway_receive_send(n_receivers::Integer = 1)
         done[] = true
         # One more message to make sure the active receiver shuts down
         Fjage._deliver(gw, GenericMessage(), false)
-        # Close all the passive receivers
-        for (task,_) in gw.tasks_waiting_for_msg
-            schedule(task, nothing)
-        end
+        # Closing the gateway ends the passive receivers
+        close(gw)
+    end
+end
+
+function until_closed(f)
+    try
+        f()
+    catch ex
+        ex isa GatewayClosedError || rethrow()
     end
 end
 
