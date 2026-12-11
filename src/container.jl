@@ -2103,7 +2103,7 @@ function _set(a::Agent, p, v)
     return set(a, p, v)
   catch end
   try
-    return setfield!(a, p, v)
+    return setfield!(a, p, convert(fieldtype(typeof(a), p), v))
   catch end
   missing
 end

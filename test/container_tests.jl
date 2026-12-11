@@ -458,5 +458,12 @@ end
   @test rsp.param == "title"
   @test rsp.values["speed"] === 340.0
   @test rsp.values["count"] === 0
+  # an integer is converted to the type of a Float64 field
+  rsp = ctparam(client; param="speed", value=330)
+  @test rsp.value === 330.0
+  @test a.speed === 330.0
+  # a value that cannot be converted leaves the field unchanged
+  rsp = ctparam(client; param="count", value="many")
+  @test rsp.value === 0
   shutdown(c)
 end
