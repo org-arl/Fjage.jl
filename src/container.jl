@@ -2051,8 +2051,6 @@ function _isunlisted(a::Agent, p, ndx)
   false
 end
 
-# call f for parameter p, in its Val form or else its Symbol form. Returns missing
-# if neither form has a method, or if the method throws (the exception is logged).
 function _paramcall(f, a::Agent, p, args...)
   for q ∈ (Val(p), p)
     applicable(f, a, q, args...) || continue
