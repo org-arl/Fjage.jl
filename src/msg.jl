@@ -212,7 +212,7 @@ function _matches(filt, msg)
   false
 end
 
-const REQUEST_PRIORITY = -100
+const REQUEST_PRIORITY = -200
 
 struct Reply{T}
   id::String

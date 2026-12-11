@@ -84,7 +84,7 @@ Send a request to the specified agent, and return at once. The block is called l
 with the response. The agentID (`aid`) must be an "owned" agentID. See the same form
 of `request()` for a gateway or an agent, whichever owns the agentID, for details.
 """
-function request(f, aid::AgentID, msg, args...; kwargs...)
+function request(f::Function, aid::AgentID, msg, args...; kwargs...)
   aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
   msg.recipient = aid
   request(f, aid.owner, msg, args...; kwargs...)
@@ -98,7 +98,7 @@ reads the replies to the request using `receive(b, ...)`. The agentID (`aid`) mu
 an "owned" agentID. See the same form of `send()` for a gateway or an agent, whichever
 owns the agentID, for details.
 """
-function send(f, aid::AgentID, msg)
+function send(f::Function, aid::AgentID, msg)
   aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
   msg.recipient = aid
   send(f, aid.owner, msg)
