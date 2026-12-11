@@ -108,9 +108,9 @@ it waits, and takes the lock again before it returns.
 
 If the behavior is stopped using `stop(b)`, this function does not return.
 Instead, it ends the behavior's action by throwing a `FjageInterruptException`
-that the behavior handles, so that `finally` blocks in the action run. If the
-action catches the exception and calls this function again, an error is logged
-and the exception is thrown again.
+that the behavior handles, so that `finally` blocks in the action run. Once the
+behavior is stopped, every call to this function throws, including in a `finally`
+block, and an error is logged for the first such call.
 
 This function may only be called from within the behavior's action. It throws an
 `ArgumentError` if called from any other task, or from an event handler of a
@@ -135,7 +135,7 @@ end
 function _interrupt(b::CoroutineBehavior)
     b.interrupts += 1
     if b.interrupts == 2
-        @error "[$(b.agent)] CoroutineBehavior carried on after it was stopped; its action must rethrow FjageInterruptException"
+        @error "[$(b.agent)] delay() called after stop(); rethrow FjageInterruptException, and do not delay during cleanup"
     end
     throw(FjageInterruptException())
 end
