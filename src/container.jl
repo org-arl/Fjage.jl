@@ -1257,6 +1257,9 @@ If a message class `T` is specified, the call waits for a response of class `T`,
 the result is known to be a `Union{T,Nothing}`. `T` may be a union of message classes.
 Responses of other classes are not taken by the request, and go to the other
 behaviors of the agent.
+
+A request has priority over the other behaviors of the agent, and over calls to
+`receive()`, for the responses it waits for.
 """
 request(a::Agent, msg::Message, timeout::Int=_timeout(a)) = _request(a, msg, Reply{Message}(msg.messageID), timeout)
 
@@ -1268,7 +1271,7 @@ function _request(a::Agent, msg, filt, timeout)
   (container(a) === nothing || !isrunning(container(a))) && return nothing
   if timeout == 0
     send(a, msg)
-    return receive(a, filt, 0)
+    return receive(a, filt, 0; priority=REQUEST_PRIORITY)
   end
   ch = Channel{Union{Message,Nothing}}(1)
   _listen(a, ch, filt, REQUEST_PRIORITY)
@@ -1318,7 +1321,8 @@ function _dont_listen(a::Agent, ch::Channel)
   end
 end
 
-# stop listening on a channel, and re-deliver any messages left behind in it
+# stop listening on a channel, and put any messages left behind in it back at the
+# front of the queue
 #
 # The channel is closed before deregistering, so that a sender blocked on a
 # `put!` into a full channel is woken (with an exception) rather than deadlocking
@@ -1327,12 +1331,18 @@ end
 # returns, no new message can arrive and the channel can be safely drained.
 function _stop_listening(a::Agent, ch::Channel)
   close(ch)
+  lock(() -> _release(a, ch, Message[]), a._processmsg)
+end
+
+function _release(a::Agent, ch::Channel, unread::Vector{Message})
   _dont_listen(a, ch)
   while isready(ch)
-    m = take!(ch)
-    m isa Message && _deliver(a, m)
+    msg = take!(ch)
+    msg isa Message && push!(unread, msg)
   end
-  lock(() -> notify(a._processmsg, true), a._processmsg)
+  prepend!(a._msgqueue, unread)
+  empty!(unread)
+  notify(a._processmsg, true)
 end
 
 function _listener_notify(a::Agent)

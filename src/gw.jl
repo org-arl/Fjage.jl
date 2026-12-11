@@ -6,7 +6,9 @@ mutable struct Listener
   const priority::Int
   const once::Bool
   const msgs::Vector{Message}
-  error::Union{Nothing,Exception}
+  const arrival::Threads.Condition
+  failed::Bool
+  error::Any
 end
 
 """
@@ -32,7 +34,7 @@ struct Gateway
   subscriptions_lock::ReentrantLock
   msgqueue::Vector{Message}
   listeners::Vector{Listener}
-  msgs::Threads.Condition # Protects msgqueue, listeners and closed
+  msgs_lock::ReentrantLock # Protects msgqueue, listeners and closed
   closed::Base.RefValue{Union{Nothing,FjageError}}
   timeout::Base.RefValue{Int}
   directory_timeout::Base.RefValue{Int}
@@ -42,7 +44,7 @@ struct Gateway
     startswith(name, "gateway-") || (name = "gateway-" * name)
     link = Link(host, port, reconnect)
     _open(link)
-    gw = new(AgentID(name, false), link, Set{String}(), ReentrantLock(), Message[], Listener[], Threads.Condition(),
+    gw = new(AgentID(name, false), link, Set{String}(), ReentrantLock(), Message[], Listener[], ReentrantLock(),
       Ref{Union{Nothing,FjageError}}(nothing), Ref{Int}(timeout), Ref{Int}(directory_timeout))
     @async _run(gw)
     gw
@@ -87,14 +89,14 @@ _shutdown(gw::Gateway) = close(gw)
 _alive(gw::Gateway) = nothing
 _isclosed(gw::Gateway) = gw.link.state === :closed
 
-_deliver(gw::Gateway, msg::Message, relay::Bool) = @lock gw.msgs _dispatch(gw, msg)
+_deliver(gw::Gateway, msg::Message, relay::Bool) = @lock gw.msgs_lock _dispatch(gw, msg)
 
 function _dispatch(gw::Gateway, msg::Message)
   for l ∈ gw.listeners
     if _accepts(gw, l, msg)
       push!(l.msgs, msg)
       deleteat!(l.msgs, 1:(length(l.msgs) - MAX_QUEUE_LEN))
-      notify(gw.msgs)
+      notify(l.arrival)
       return
     end
   end
@@ -104,19 +106,20 @@ function _dispatch(gw::Gateway, msg::Message)
 end
 
 function _accepts(gw::Gateway, l::Listener, msg::Message)
-  l.error === nothing || return false
+  l.failed && return false
   l.once && !isempty(l.msgs) && return false
   try
     _matches(l.filt, msg)
   catch ex
+    l.failed = true
     l.error = ex
-    notify(gw.msgs)
+    notify(l.arrival)
     false
   end
 end
 
 function _listen(gw::Gateway, filt, priority, once)
-  l = Listener(filt, priority, once, Message[], nothing)
+  l = Listener(filt, priority, once, Message[], Threads.Condition(gw.msgs_lock), false, nothing)
   idx = findfirst(other -> other.priority > priority, gw.listeners)
   idx === nothing ? push!(gw.listeners, l) : insert!(gw.listeners, idx, l)
   l
@@ -131,20 +134,23 @@ function _unlisten(gw::Gateway, l::Listener)
 end
 
 function _await(gw::Gateway, l::Listener, filt, deadline)
-  while true
-    idx = findfirst(msg -> _matches(filt, msg), l.msgs)
-    idx === nothing || return popat!(l.msgs, idx)
-    l.error === nothing || throw(l.error)
-    err = gw.closed[]
-    err === nothing || throw(err)
-    remaining = deadline - _monotonic()
-    remaining > 0 || return nothing
-    timer = isfinite(remaining) ? Timer(_ -> @lock(gw.msgs, notify(gw.msgs)), remaining) : nothing
-    try
-      wait(gw.msgs)
-    finally
-      timer === nothing || close(timer)
+  timer = nothing
+  try
+    while true
+      idx = findfirst(msg -> _matches(filt, msg), l.msgs)
+      idx === nothing || return popat!(l.msgs, idx)
+      l.failed && throw(l.error)
+      err = gw.closed[]
+      err === nothing || throw(err)
+      remaining = deadline - _monotonic()
+      remaining > 0 || return nothing
+      if isfinite(remaining) && (timer === nothing || !isopen(timer))
+        timer = Timer(_ -> @lock(l.arrival, notify(l.arrival)), remaining)
+      end
+      wait(l.arrival)
     end
+  finally
+    timer === nothing || close(timer)
   end
 end
 
@@ -156,9 +162,9 @@ end
 
 function _close(gw::Gateway, err)
   _shut(gw.link, err) || return
-  @lock gw.msgs begin
+  @lock gw.msgs_lock begin
     gw.closed[] = err
-    notify(gw.msgs)
+    foreach(l -> notify(l.arrival), gw.listeners)
   end
   nothing
 end
@@ -437,7 +443,7 @@ receive(gw::Gateway, filt, timeout=0) = _receive(gw, filt, timeout)
 receive(gw::Gateway, ::Type{T}, timeout=0) where T = _receive(gw, T, timeout)::Union{T,Nothing}
 
 function _receive(gw::Gateway, filt, timeout)
-  @lock gw.msgs begin
+  @lock gw.msgs_lock begin
     _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
     idx = findfirst(msg -> _matches(filt, msg), gw.msgqueue)
     idx === nothing || return popat!(gw.msgqueue, idx)
@@ -475,21 +481,21 @@ end
 function _request(gw::Gateway, msg, filt, timeout)
   l = _send_listening(gw, msg, filt, true)
   try
-    @lock gw.msgs _await(gw, l, nothing, _deadline(timeout))
+    @lock gw.msgs_lock _await(gw, l, nothing, _deadline(timeout))
   finally
-    @lock gw.msgs _unlisten(gw, l)
+    @lock gw.msgs_lock _unlisten(gw, l)
   end
 end
 
 function _send_listening(gw::Gateway, msg, filt, once)
-  l = @lock gw.msgs begin
+  l = @lock gw.msgs_lock begin
     _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
     _listen(gw, filt, REQUEST_PRIORITY, once)
   end
   try
     send(gw, msg) || throw(GatewayClosedError("gateway is closed"))
   catch
-    @lock gw.msgs _unlisten(gw, l)
+    @lock gw.msgs_lock _unlisten(gw, l)
     rethrow()
   end
   l
@@ -532,11 +538,11 @@ errormonitor(request(aid, req, 1000; ontimeout = :call) do rsp
 end)
 ```
 """
-function request(f, gw::Gateway, msg::Message, timeout=gw.timeout[]; ontimeout=:warn)
+function request(f::Function, gw::Gateway, msg::Message, timeout=gw.timeout[]; ontimeout=:warn)
   _request(f, gw, msg, Reply{Message}(msg.messageID), timeout, ontimeout)
 end
 
-function request(f, gw::Gateway, msg::Message, ::Type{T}, timeout=gw.timeout[]; ontimeout=:warn) where T
+function request(f::Function, gw::Gateway, msg::Message, ::Type{T}, timeout=gw.timeout[]; ontimeout=:warn) where T
   _request(f, gw, msg, Reply{T}(msg.messageID), timeout, ontimeout)
 end
 
@@ -546,9 +552,9 @@ function _request(f, gw::Gateway, msg, filt, timeout, ontimeout)
   deadline = _deadline(timeout)
   @async begin
     rsp = try
-      @lock gw.msgs _await(gw, l, nothing, deadline)
+      @lock gw.msgs_lock _await(gw, l, nothing, deadline)
     finally
-      @lock gw.msgs _unlisten(gw, l)
+      @lock gw.msgs_lock _unlisten(gw, l)
     end
     rsp === nothing ? _timedout(f, ontimeout, gw, msg) : f(rsp)
   end
@@ -596,12 +602,12 @@ errormonitor(send(aid, req) do c
 end)
 ```
 """
-function send(f, gw::Gateway, msg::Message)
+function send(f::Function, gw::Gateway, msg::Message)
   l = _send_listening(gw, msg, Reply{Message}(msg.messageID), false)
   @async try
     f(Conversation(gw, l))
   finally
-    @lock gw.msgs _unlisten(gw, l)
+    @lock gw.msgs_lock _unlisten(gw, l)
   end
 end
 
@@ -623,7 +629,7 @@ receive(c::Conversation, timeout::Int=0) = _receive(c, nothing, timeout)
 receive(c::Conversation, filt, timeout=0) = _receive(c, filt, timeout)
 receive(c::Conversation, ::Type{T}, timeout=0) where T = _receive(c, T, timeout)::Union{T,Nothing}
 
-_receive(c::Conversation, filt, timeout) = @lock c.gw.msgs _await(c.gw, c.listener, filt, _deadline(timeout))
+_receive(c::Conversation, filt, timeout) = @lock c.gw.msgs_lock _await(c.gw, c.listener, filt, _deadline(timeout))
 
 """
     flush(gw)
@@ -631,6 +637,6 @@ _receive(c::Conversation, filt, timeout) = @lock c.gw.msgs _await(c.gw, c.listen
 Flush the incoming message queue.
 """
 function Base.flush(gw::Gateway)
-  @lock gw.msgs empty!(gw.msgqueue)
+  @lock gw.msgs_lock empty!(gw.msgqueue)
   nothing
 end

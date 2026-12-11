@@ -13,6 +13,9 @@ mutable struct ReplyBehavior{M<:Message,F,O} <: Behavior
   const deadline::Float64
   const action::F
   const ontimeout::O
+  value::Any
+  failed::Bool
+  ready::Bool
 end
 
 mutable struct ConversationBehavior <: Behavior
@@ -27,7 +30,12 @@ mutable struct ConversationBehavior <: Behavior
   const action::Any
   task::Union{Nothing,Task}
   interrupts::Int
+  value::Any
+  failed::Bool
+  ready::Bool
 end
+
+const BlockBehavior = Union{ReplyBehavior,ConversationBehavior}
 
 """
     b = request(a::Agent, msg::Message[, timeout::Int]; ontimeout=:warn) do rsp ... end
@@ -48,6 +56,10 @@ behaviors of the agent.
 - `:call` calls the block with `nothing`.
 - A function `f` is called as `f()`, while holding the lock of the agent.
 
+The request has priority over the other behaviors of the agent for its response.
+Once the request has ended, `isready(b)` is `true` and `fetch(b)` gives the value of
+the block.
+
 # Examples:
 ```julia
 request(aid, req) do rsp
@@ -60,18 +72,19 @@ request(aid, req, MyRsp, 1000; ontimeout = :call) do rsp
 end
 ```
 """
-function request(f, a::Agent, msg::Message, timeout::Int=_timeout(a); ontimeout=:warn)
+function request(f::Function, a::Agent, msg::Message, timeout::Int=_timeout(a); ontimeout=:warn)
   _request(f, a, msg, Reply{Message}(msg.messageID), timeout, ontimeout)
 end
 
-function request(f, a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a); ontimeout=:warn) where T
+function request(f::Function, a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a); ontimeout=:warn) where T
   _request(f, a, msg, Reply{T}(msg.messageID), timeout, ontimeout)
 end
 
 function _request(f, a::Agent, msg, filt, timeout, ontimeout)
   _check_ontimeout(ontimeout)
   replies = ReplyChannel(1)
-  b = ReplyBehavior(nothing, nothing, nothing, false, 0, msg, replies, _deadline(timeout), f, ontimeout)
+  b = ReplyBehavior(nothing, nothing, nothing, false, 0, msg, replies, _deadline(timeout), f, ontimeout,
+    nothing, false, false)
   _send_listening(a, b, msg, filt)
 end
 
@@ -83,8 +96,10 @@ the request one at a time using `receive(b, ...)`, where `b` is the
 `ConversationBehavior` passed to the block. This suits a request that gets several
 replies. The behavior is added to the agent, and is returned.
 
-Every reply to the request that arrives before the block ends belongs to the block.
-Replies that the block did not read are handed back to the agent when the block ends.
+Every reply to the request that arrives before the block ends belongs to the block,
+which has priority over the other behaviors of the agent for them. Replies that the
+block did not read are handed back to the agent when the block ends. Once the block
+has ended, `isready(b)` is `true` and `fetch(b)` gives its value.
 
 # Examples:
 ```julia
@@ -98,9 +113,10 @@ send(aid, req) do b
 end
 ```
 """
-function send(f, a::Agent, msg::Message)
+function send(f::Function, a::Agent, msg::Message)
   filt = Reply{Message}(msg.messageID)
-  b = ConversationBehavior(nothing, nothing, nothing, false, 0, filt, ReplyChannel(1), Message[], f, nothing, 0)
+  b = ConversationBehavior(nothing, nothing, nothing, false, 0, filt, ReplyChannel(1), Message[], f, nothing, 0,
+    nothing, false, false)
   _send_listening(a, b, msg, filt)
 end
 
@@ -127,18 +143,61 @@ end
 function _unlisten(a::Agent, replies::ReplyChannel, unread)
   lock(a._processmsg) do
     close(replies)
-    _dont_listen(a, replies)
-    foreach(msg -> _deliver(a, msg), unread)
-    while isready(replies)
-      msg = take!(replies)
-      msg === nothing || _deliver(a, msg)
-    end
-    notify(a._processmsg, true)
+    _release(a, replies, unread)
   end
   nothing
 end
 
-function stop(b::Union{ReplyBehavior,ConversationBehavior})
+"""
+    isready(b)
+
+Check if the block of a request made with `request(a, msg) do rsp ... end` or
+`send(a, msg) do b ... end` has ended, so that `fetch(b)` gives its value. This is
+also `true` once a request has timed out or has been stopped.
+"""
+Base.isready(b::BlockBehavior) = b.ready
+
+"""
+    fetch(b)
+
+Get the value of the block of a request made with `request(a, msg) do rsp ... end` or
+`send(a, msg) do b ... end`. Unlike `fetch()` on a task, this function does not wait.
+It throws an `ArgumentError` if the block has not ended, so check `isready(b)` first.
+
+The value is `nothing` if the request was stopped, or timed out without the block
+being called. If `ontimeout` was `:call` or a function, the value is that of the
+block or of the function. If the block threw an error, this function throws it.
+
+# Examples:
+```julia
+b = request(rsp -> rsp.temperature, device, TemperatureReq())
+
+add(a, TickerBehavior(1000) do a, t
+  isready(b) && update(a, fetch(b))
+end)
+```
+"""
+function Base.fetch(b::BlockBehavior)
+  b.ready || throw(ArgumentError("the block has not ended; check isready(b) before fetch(b)"))
+  b.failed && throw(b.value)
+  b.value
+end
+
+function _conclude(b::BlockBehavior, a::Agent)
+  b.done = true
+  _remove_behavior!(a, b)
+  b.agent = nothing
+  b.ready = true
+  nothing
+end
+
+function _fail(b::BlockBehavior, a::Agent, ex)
+  b.value = ex
+  b.failed = true
+  reconnect(container(a), ex) || logerror(a)
+end
+
+function stop(b::BlockBehavior)
   b.done = true
   a = b.agent
   a === nothing || _wake(a, b.replies)
@@ -150,24 +209,23 @@ function action(b::ReplyBehavior)
   a = b.agent
   remaining = b.deadline - _monotonic()
   timer = isfinite(remaining) ? Timer(_ -> _wake(a, b.replies), max(remaining, 0)) : nothing
+  unread = Message[]
   try
     rsp = take!(b.replies)
     if done(b)
-      rsp === nothing || _deliver(a, rsp)
+      rsp === nothing || push!(unread, rsp)
     elseif rsp === nothing
-      lock(() -> _timedout(b.action, b.ontimeout, a, b.request), a._lock)
+      b.value = lock(() -> _timedout(b.action, b.ontimeout, a, b.request), a._lock)
     else
-      lock(() -> b.action(rsp), a._lock)
+      b.value = lock(() -> b.action(rsp), a._lock)
     end
   catch ex
-    reconnect(container(a), ex) || logerror(a)
+    _fail(b, a, ex)
   finally
     timer === nothing || close(timer)
-    _unlisten(a, b.replies, Message[])
+    _unlisten(a, b.replies, unread)
   end
-  b.done = true
-  _remove_behavior!(a, b)
-  b.agent = nothing
+  _conclude(b, a)
 end
 
 """
@@ -194,16 +252,14 @@ function action(b::ConversationBehavior)
   b.task = current_task()
   try
     _wait_for_restart(b)
-    done(b) || lock(() -> b.action(b), a._lock)
+    done(b) || (b.value = lock(() -> b.action(b), a._lock))
   catch ex
-    ex isa FjageInterruptException || reconnect(container(a), ex) || logerror(a)
+    ex isa FjageInterruptException || _fail(b, a, ex)
   finally
     _unlisten(a, b.replies, b.unread)
   end
-  b.done = true
   b.task = nothing
-  _remove_behavior!(a, b)
-  b.agent = nothing
+  _conclude(b, a)
 end
 
 """

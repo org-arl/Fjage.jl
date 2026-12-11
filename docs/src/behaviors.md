@@ -79,6 +79,28 @@ end
 
 The call returns a behavior, and `stop(b)` on it cancels the request.
 
+The value of the block is kept in the behavior. `isready(b)` tells whether the request
+has ended, and `fetch(b)` then gives the value of the block. Another behavior can use
+this to pick up the result later:
+
+```julia
+b = request(rsp -> rsp.temperature, device, TemperatureReq())
+
+add(a, TickerBehavior(1000) do a, t
+  isready(b) && update(a, fetch(b))
+end)
+```
+
+`fetch(b)` does not wait. It throws an `ArgumentError` if the request has not ended,
+so check `isready(b)` first. The value is `nothing` if the request was stopped, or
+timed out without the block being called. If the block threw an error, `fetch(b)`
+throws it.
+
+A request has priority over the other behaviors of the agent for its reply. This
+holds for the blocking `request()` too. A `MessageBehavior` or a call to `receive()`
+whose filter matches the reply does not get it, unless it was given a higher
+priority explicitly.
+
 ## Conversations
 
 Some requests get several replies, such as an `AGREE` followed by notifications. A
@@ -107,8 +129,9 @@ in practice every call in a block needs a timeout.
 
 Every reply to the request that arrives before the block ends belongs to the block,
 whether the block is waiting for it or not. Replies that the block did not read are
-handed back to the agent when the block ends, and are then processed like any other
-message.
+handed back to the agent when the block ends, in the order they arrived, and are
+then processed like any other message. `isready(b)` and `fetch(b)` give the value of
+the block once it has ended, as for a request with a single reply.
 
 The block runs like the function of a `CoroutineBehavior`. The agent is locked while
 it runs, and unlocked while it waits in `receive(b, ...)`. `stop(b)` ends the block at

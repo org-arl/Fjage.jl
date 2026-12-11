@@ -379,3 +379,134 @@ end
   @test_throws GatewayClosedError send(c -> :called, gw, ShellExecReq(recipient=shell))
   close(server)
 end
+
+@testset "unread replies keep their order (agent)" begin
+  c, a = rtcontainer()
+  b = send(b -> sleep(0.3), a, rtreq(4))
+  @test rtwait(() -> length(a.seen) == 5)
+  @test [msg isa RTNtf ? msg.step : 0 for msg ∈ a.seen] == [1, 2, 3, 4, 0]
+  empty!(a.seen)
+  got = Channel{Any}(1)
+  b = send(a, rtreq(4)) do b
+    sleep(0.3)
+    put!(got, receive(b, msg -> msg isa RTNtf && msg.step == 3))
+  end
+  @test take!(got).step == 3
+  @test rtwait(() -> length(a.seen) == 4)
+  @test [msg isa RTNtf ? msg.step : 0 for msg ∈ a.seen] == [1, 2, 4, 0]
+  empty!(a.seen)
+  @test request(a, rtreq(3), 5000).step == 1
+  @test rtwait(() -> length(a.seen) == 3)
+  @test [msg isa RTNtf ? msg.step : 0 for msg ∈ a.seen] == [2, 3, 0]
+  shutdown(c)
+end
+
+@testset "request priority over later listeners (agent)" begin
+  c, a = rtcontainer()
+  worker = c.agents["worker"]
+  taken = Channel{Any}(10)
+  got = Channel{Any}(10)
+  reply(req) = send(worker, BareMessage(recipient=AgentID("client"), inReplyTo=req.messageID))
+  starters = (
+    req -> send(b -> put!(got, receive(b, 5000)), a, req),
+    req -> request(rsp -> put!(got, rsp), a, req, 5000),
+    req -> @async(put!(got, request(a, req, 5000))),
+    req -> @async(put!(got, request(a, req, BareMessage, 5000)))
+  )
+  for start ∈ starters
+    req = rtreq(0, "nobody")
+    start(req)
+    sleep(0.1)
+    later = add(a, MessageBehavior((a, b, msg) -> put!(taken, msg), BareMessage))
+    sleep(0.1)
+    reply(req)
+    rsp = take!(got)
+    @test rsp isa BareMessage
+    @test rsp.inReplyTo == req.messageID
+    stop(later)
+  end
+  @test !isready(taken)
+  shutdown(c)
+end
+
+@testset "isready and fetch (agent)" begin
+  c, a = rtcontainer()
+  nobody() = rtreq(0, "nobody")
+  b = request(rsp -> rsp.performative, a, nobody(), 300; ontimeout=:ignore)
+  @test !isready(b)
+  @test_throws ArgumentError fetch(b)
+  @test rtwait(() -> isready(b))
+  @test fetch(b) === nothing
+  b = request(rsp -> rsp.performative, a, rtreq())
+  @test rtwait(() -> isready(b))
+  @test fetch(b) == Performative.AGREE
+  @test b.agent === nothing
+  b = request(rsp -> (rsp, :called), a, nobody(), 100; ontimeout=:call)
+  @test rtwait(() -> isready(b))
+  @test fetch(b) == (nothing, :called)
+  b = request(rsp -> :called, a, nobody(), 100; ontimeout=() -> :timedout)
+  @test rtwait(() -> isready(b))
+  @test fetch(b) === :timedout
+  b = request(rsp -> :called, a, nobody(), 5000)
+  stop(b)
+  @test rtwait(() -> isready(b))
+  @test fetch(b) === nothing
+  @test_logs (:error,) begin
+    b = request(rsp -> error("bad block"), a, rtreq())
+    @test rtwait(() -> isready(b))
+  end
+  @test_throws ErrorException fetch(b)
+  @test_throws ErrorException fetch(b)
+  b = send(a, rtreq(2)) do b
+    sum(receive(b, RTNtf, 5000).step for _ ∈ 1:2)
+  end
+  @test !isready(b)
+  @test rtwait(() -> isready(b))
+  @test fetch(b) == 3
+  b = send(b -> receive(b, -1), a, nobody())
+  sleep(0.1)
+  @test !isready(b)
+  stop(b)
+  @test rtwait(() -> isready(b))
+  @test fetch(b) === nothing
+  @test_logs (:error,) begin
+    b = send(b -> error("bad block"), a, rtreq())
+    @test rtwait(() -> isready(b))
+  end
+  @test_throws ErrorException fetch(b)
+  shutdown(c)
+end
+
+@testset "many requests waiting on one gateway" begin
+  server, port = rtmaster()
+  gw = Gateway("127.0.0.1", port)
+  reqs = [PutFileReq(recipient=AgentID("shell")) for _ ∈ 1:200]
+  tasks = [request(rsp -> rsp.inReplyTo, gw, req, 60000) for req ∈ reqs]
+  @test timedwait(() -> length(gw.listeners) == length(reqs), 5.0) === :ok
+  elapsed = @elapsed begin
+    foreach(req -> Fjage._deliver(gw, BareMessage(inReplyTo=req.messageID), false), reqs)
+    replies = fetch.(tasks)
+  end
+  @test replies == [req.messageID for req ∈ reqs]
+  @test elapsed < 5.0
+  @test isempty(gw.listeners)
+  close(gw)
+  close(server)
+end
+
+@testset "filter that throws a value that is not an exception (gateway)" begin
+  server, port = rtmaster()
+  gw = Gateway("127.0.0.1", port)
+  faulty = @async rtoutcome(() -> receive(gw, msg -> throw(:oops), 5000))
+  @test timedwait(() -> !isempty(gw.listeners), 5.0) === :ok
+  Fjage._deliver(gw, BareMessage(), false)
+  @test fetch(faulty) === :oops
+  @test receive(gw) isa BareMessage
+  close(gw)
+  close(server)
+end
+
+@testset "no ambiguous request, send or receive methods" begin
+  ambiguous = filter(pair -> pair[1].name ∈ (:request, :send, :receive), Test.detect_ambiguities(Fjage))
+  @test isempty(ambiguous)
+end
