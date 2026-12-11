@@ -110,7 +110,8 @@ If the behavior is stopped using `stop(b)`, this function does not return.
 Instead, it ends the behavior's action by throwing a `FjageInterruptException`
 that the behavior handles, so that `finally` blocks in the action run. Once the
 behavior is stopped, every call to this function throws, including in a `finally`
-block, and an error is logged for the first such call.
+block. The first call that throws is meant to end the action. If the action calls
+this function again after that, an error is logged.
 
 This function may only be called from within the behavior's action. It throws an
 `ArgumentError` if called from any other task, or from an event handler of a
