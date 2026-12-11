@@ -148,7 +148,8 @@ end
     trigger!(b::FSMBehavior, event)
 
 Trigger an event in the FSM. The event handler `onevent` is called before this
-function returns, and must not call `delay` on a `CoroutineBehavior`.
+function returns, and must not call `delay` on a `CoroutineBehavior` or `receive` on
+a `ConversationBehavior`.
 """
 function trigger!(b::FSMBehavior, event)
   task_local_storage(HANDLING_EVENT, true) do
