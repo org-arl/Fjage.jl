@@ -285,7 +285,7 @@ end
   b = CyclicBehavior((a, b) -> Threads.atomic_add!(n, 1))
   add(a, b)
   # concurrent block and restart must not hang or crash the behavior
-  hammers = [Threads.@spawn begin
+  hammers = [@async begin
       for _ in 1:250
         block(b)
         yield()
