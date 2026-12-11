@@ -2051,15 +2051,18 @@ function _isunlisted(a::Agent, p, ndx)
   false
 end
 
+function _logged(f, a::Agent, args...)
+  try
+    f(a, args...)
+  catch ex
+    reconnect(container(a), ex) || logerror(a; level=Logging.Warn)
+    missing
+  end
+end
+
 function _paramcall(f, a::Agent, p, args...)
   for q ∈ (Val(p), p)
-    applicable(f, a, q, args...) || continue
-    try
-      return f(a, q, args...)
-    catch ex
-      reconnect(container(a), ex) || logerror(a; level=Logging.Warn)
-      return missing
-    end
+    applicable(f, a, q, args...) && return _logged(f, a, q, args...)
   end
   missing
 end
@@ -2080,17 +2083,42 @@ end
 
 _get(a::Agent, p, ndx::Int) = _paramcall(get, a, p, ndx), _isreadonly(a, p, ndx)
 
-function _set(a::Agent, p, v)
-  _hasparamcall(set, a, p, v) && return _paramcall(set, a, p, v)
-  hasfield(typeof(a), p) || return missing
+function _setters(a::Agent, p, ndx...)
+  [(q, m) for q ∈ (Val(p), p) for m ∈ methods(set, [typeof(a), typeof(q), typeof.(ndx)..., Any])]
+end
+
+function _valuetype(m::Method)
+  T = Base.unwrap_unionall(m.sig).parameters[end]
+  T isa TypeVar ? T.ub : T
+end
+
+function _tryconvert(T, v)
   try
-    setfield!(a, p, convert(fieldtype(typeof(a), p), v))
+    convert(T, v)
   catch
     missing
   end
 end
 
-_set(a::Agent, p, ndx::Int, v) = _paramcall(set, a, p, ndx, v)
+function _callsetter(a::Agent, setters, p, ndx, v)
+  _hasparamcall(set, a, p, ndx..., v) && return _paramcall(set, a, p, ndx..., v)
+  for (q, m) ∈ setters
+    cv = _tryconvert(_valuetype(m), v)
+    cv === missing && continue
+    applicable(set, a, q, ndx..., cv) && return _logged(set, a, q, ndx..., cv)
+  end
+  missing
+end
+
+function _set(a::Agent, p, v)
+  setters = _setters(a, p)
+  isempty(setters) || return _callsetter(a, setters, p, (), v)
+  hasfield(typeof(a), p) || return missing
+  cv = _tryconvert(fieldtype(typeof(a), p), v)
+  cv === missing ? missing : setfield!(a, p, cv)
+end
+
+_set(a::Agent, p, ndx::Int, v) = _callsetter(a, _setters(a, p, ndx), p, (ndx,), v)
 
 function _paramreq_action(a::Agent, b::MessageBehavior, msg::ParameterReq)
   # resolve requests
