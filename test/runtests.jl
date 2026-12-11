@@ -374,6 +374,7 @@ include("container_tests.jl")
 end
 
 Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event) = (b.events += 1)
+Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = delay(event, 100)
 
 @testset "CoroutineBehavior" begin
 
@@ -483,6 +484,84 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event) = (b.events += 1)
     @test_throws ArgumentError delay(b, 100)
     @test fetch(@async try delay(b, 100) catch ex; ex end) isa ArgumentError
     stop(b)
+  end
+
+  @testset "interrupt" begin
+    # test that a stopped CoroutineBehavior is ended by a FjageInterruptException
+    started = Channel{Nothing}(1)
+    caught = Channel{Any}(1)
+    b = CoroutineBehavior() do a, b
+      try
+        put!(started, nothing)
+        delay(b, 10000)
+      catch ex
+        put!(caught, ex)
+        rethrow()
+      end
+    end
+    @test_logs begin
+      add(a, b)
+      timedwait(() -> isready(started), 5.0)
+      stop(b)
+      timedwait(() -> isready(caught) && !(b in a._behaviors), 5.0)
+    end
+    @test isready(caught)
+    @test take!(caught) isa FjageInterruptException
+    @test done(b)
+    @test !(b in a._behaviors)
+  end
+
+  @testset "swallowed interrupt" begin
+    # test that a CoroutineBehavior that carries on after it is stopped is reported once
+    started = Channel{Nothing}(1)
+    caught = Any[]
+    b = CoroutineBehavior() do a, b
+      put!(started, nothing)
+      for _ in 1:3
+        try
+          delay(b, 10000)
+        catch ex
+          push!(caught, ex)
+        end
+      end
+    end
+    @test_logs (:error, r"carried on after it was stopped") begin
+      add(a, b)
+      timedwait(() -> isready(started), 5.0)
+      stop(b)
+      timedwait(() -> !(b in a._behaviors), 5.0)
+    end
+    @test length(caught) == 3
+    @test all(ex -> ex isa FjageInterruptException, caught)
+    @test done(b)
+    @test !(b in a._behaviors)
+    @test trylock(a._lock)
+    unlock(a._lock)
+  end
+
+  @testset "event handler" begin
+    # test that delay throws when called from an FSM event handler
+    fsm = CoroutineTestFSM()
+    add(a, fsm)
+    result = Channel{Any}(1)
+    b = CoroutineBehavior() do a, b
+      try
+        trigger!(fsm, b)
+        put!(result, nothing)
+      catch ex
+        put!(result, ex)
+      end
+      delay(b, 100)
+      trigger!(fsm, :event)
+    end
+    add(a, b)
+    timedwait(() -> isready(result), 5.0)
+    @test isready(result)
+    @test take!(result) isa ArgumentError
+    timedwait(() -> done(b), 5.0)
+    @test done(b)
+    @test fsm.events == 1
+    stop(fsm)
   end
 
 end
