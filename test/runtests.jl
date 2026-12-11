@@ -514,7 +514,7 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
   end
 
   @testset "swallowed interrupt" begin
-    # test that a CoroutineBehavior that carries on after it is stopped is reported once
+    # test that a CoroutineBehavior that delays after it is stopped is reported once
     started = Channel{Nothing}(1)
     caught = Any[]
     b = CoroutineBehavior() do a, b
@@ -527,7 +527,7 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
         end
       end
     end
-    @test_logs (:error, r"carried on after it was stopped") begin
+    @test_logs (:error, r"delay\(\) called after stop\(\)") begin
       add(a, b)
       timedwait(() -> isready(started), 5.0)
       stop(b)
