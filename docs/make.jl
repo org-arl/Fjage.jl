@@ -12,6 +12,7 @@ makedocs(
       "Fjage.md",
       "gw.md",
       "container.md",
+      "behaviors.md",
       "aid.md",
       "msg.md",
       "const.md",

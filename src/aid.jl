@@ -60,9 +60,9 @@ The agentID (`aid`) specified must be an "owned" agentID obtained from the `agen
 or returned by the `agentforservice(gw, service)` function. The timeout is specified in milliseconds,
 and defaults to the default timeout of the owner (1 second unless configured).
 
-If a message type `T` is specified, the result is known to be a `Union{T,Nothing}`.
-`T` may be a union of message types. A response that is not of type `T` is discarded,
-and `nothing` is returned.
+If a message type `T` is specified, the call waits for a response of type `T`, and
+the result is known to be a `Union{T,Nothing}`. `T` may be a union of message types.
+Responses of other types are not taken by the request.
 """
 function request(aid::AgentID, msg, timeout=_timeout(aid.owner))
   aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
@@ -70,7 +70,39 @@ function request(aid::AgentID, msg, timeout=_timeout(aid.owner))
   request(aid.owner, msg, timeout)
 end
 
-request(aid::AgentID, msg, ::Type{T}, timeout=_timeout(aid.owner)) where T = _expect(request(aid, msg, timeout), T)
+function request(aid::AgentID, msg, ::Type{T}, timeout=_timeout(aid.owner)) where T
+  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+  msg.recipient = aid
+  request(aid.owner, msg, T, timeout)
+end
+
+"""
+    request(aid, msg[, timeout]; ontimeout=:warn) do rsp ... end
+    request(aid, msg, T[, timeout]; ontimeout=:warn) do rsp ... end
+
+Send a request to the specified agent, and return at once. The block is called later
+with the response. The agentID (`aid`) must be an "owned" agentID. See the same form
+of `request()` for a gateway or an agent, whichever owns the agentID, for details.
+"""
+function request(f, aid::AgentID, msg, args...; kwargs...)
+  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+  msg.recipient = aid
+  request(f, aid.owner, msg, args...; kwargs...)
+end
+
+"""
+    send(aid, msg) do b ... end
+
+Send a request to the specified agent, and return at once. The block runs later, and
+reads the replies to the request using `receive(b, ...)`. The agentID (`aid`) must be
+an "owned" agentID. See the same form of `send()` for a gateway or an agent, whichever
+owns the agentID, for details.
+"""
+function send(f, aid::AgentID, msg)
+  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+  msg.recipient = aid
+  send(f, aid.owner, msg)
+end
 
 _timeout(::Nothing) = timeout[]
 
