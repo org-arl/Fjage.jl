@@ -746,7 +746,7 @@ Log current exception with a stack trace.
 function logerror(src=nothing)
   io = IOBuffer()
   src === nothing || print(io, "[$src] ")
-  Base.show_exception_stack(IOContext(io, :limit => true), Base.catch_stack())
+  Base.show_exception_stack(IOContext(io, :limit => true), current_exceptions())
   @error String(take!(io))
 end
 
