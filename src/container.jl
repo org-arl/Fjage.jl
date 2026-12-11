@@ -1488,8 +1488,8 @@ end
 """
     reset(b::Behavior)
 
-Resets a behavior, removing it from an agent running it. Once a behavior is
-reset, it may be reused later by adding it to an agent.
+Resets a behavior that has ended, so that it may be reused later by adding it to
+an agent. A behavior that is still running must not be reset.
 """
 function reset(b::Behavior)
   b.agent === nothing || _remove_behavior!(b.agent, b)
@@ -1507,7 +1507,8 @@ Base.reset(b::Behavior) = reset(b)
 """
     stop(b::Behavior)
 
-Terminates a behavior.
+Terminates a behavior at the next opportunity. A callback of the behavior that is
+running when `stop` is called is not interrupted.
 """
 function stop(b::Behavior)
   b.done = true

@@ -1,4 +1,4 @@
-export CoroutineBehavior
+export CoroutineBehavior, FjageInterruptException
 
 mutable struct CoroutineBehavior <: Behavior
     agent::Union{Nothing,Agent}
@@ -9,9 +9,32 @@ mutable struct CoroutineBehavior <: Behavior
 
     action::Any
     task::Union{Nothing,Task}
+    interrupts::Int
 end
 
-struct StoppedDuringDelay <: Exception end
+"""
+    FjageInterruptException()
+
+Thrown by `delay(b, millis)` to end the action of a `CoroutineBehavior` that has
+been stopped. It is not an error, and the behavior handles it.
+
+An action that catches exceptions around a call to `delay` must rethrow this
+exception, or it carries on running after the behavior is stopped.
+
+# Examples:
+```julia
+add(a, CoroutineBehavior() do a, b
+  try
+    delay(b, 500)
+    dosomething(a)
+  catch ex
+    ex isa FjageInterruptException && rethrow()
+    @warn "Something went wrong" exception=ex
+  end
+end)
+```
+"""
+struct FjageInterruptException <: Exception end
 
 """
     CoroutineBehavior(action)
@@ -24,9 +47,12 @@ calling `delay(b, millis)`, which immediately blocks the behavior for
 `millis` milliseconds. The agent is locked while `action` runs, and unlocked
 during each delay.
 
-If the behavior is stopped using `stop(b)`, the delay in progress (or the next
-call to `delay`) ends the action: the rest of `action` is skipped, but its
-`finally` blocks run.
+If the behavior is stopped using `stop(b)`, it ends at the delay in progress, or
+at the next call to `delay`. That call throws a `FjageInterruptException`, so the
+rest of `action` is skipped, but its `finally` blocks run. An `action` that
+catches exceptions around a call to `delay` must rethrow this exception. If
+`action` does not call `delay` again, it runs to its end. If the behavior is
+stopped before it starts, `action` is never called.
 
 # Examples:
 ```julia
@@ -51,16 +77,18 @@ function CoroutineBehavior(action)
         0,       # priority
         action,  # action
         nothing, # task
+        0,       # interrupts
     )
 end
 
 function action(b::CoroutineBehavior)
     b.task = current_task()
+    b.interrupts = 0
     try
         _wait_for_restart(b)
         done(b) || _mutex_call(b.action, b.agent, b)
     catch ex
-        ex isa StoppedDuringDelay || logerror(b.agent)
+        ex isa FjageInterruptException || logerror(b.agent)
     end
     b.done = true
     b.task = nothing
@@ -79,14 +107,19 @@ block has expired or the behavior is restarted using `restart(b)`. Unlike
 it waits, and takes the lock again before it returns.
 
 If the behavior is stopped using `stop(b)`, this function does not return.
-Instead, it ends the behavior's action by throwing an exception that the
-behavior handles, so that `finally` blocks in the action run.
+Instead, it ends the behavior's action by throwing a `FjageInterruptException`
+that the behavior handles, so that `finally` blocks in the action run. If the
+action catches the exception and calls this function again, an error is logged
+and the exception is thrown again.
 
-This function may only be called from within the behavior's action, and throws
-an `ArgumentError` if called from any other task.
+This function may only be called from within the behavior's action. It throws an
+`ArgumentError` if called from any other task, or from an event handler of a
+`FSMBehavior` that the action called using `trigger!`.
 """
 function delay(b::CoroutineBehavior, millis)
     current_task() === b.task || throw(ArgumentError("delay() called outside the action of the CoroutineBehavior"))
+    _handling_event() && throw(ArgumentError("delay() called from an event handler of a FSMBehavior"))
+    done(b) && _interrupt(b)
     a = b.agent
     block(b, millis)
     unlock(a._lock)
@@ -95,6 +128,14 @@ function delay(b::CoroutineBehavior, millis)
     finally
         lock(a._lock)
     end
-    done(b) && throw(StoppedDuringDelay())
+    done(b) && _interrupt(b)
     nothing
+end
+
+function _interrupt(b::CoroutineBehavior)
+    b.interrupts += 1
+    if b.interrupts == 2
+        @error "[$(b.agent)] CoroutineBehavior carried on after it was stopped; its action must rethrow FjageInterruptException"
+    end
+    throw(FjageInterruptException())
 end

@@ -20,6 +20,7 @@ FSMState(s::Symbol) = SymbolicState{s}()
 const INIT = FSMState(:INIT)
 const FINAL = FSMState(:FINAL)
 const REENTER = FSMState(:REENTER)
+const HANDLING_EVENT = :fjage_handling_event
 
 """
 The `@states` macro is used to define a set of FSM states. The macro takes in a list of
@@ -145,9 +146,16 @@ end
 """
     trigger!(b::FSMBehavior, event)
 
-Trigger an event in the FSM.
+Trigger an event in the FSM. The event handler `onevent` is called before this
+function returns, and must not call `delay` on a `CoroutineBehavior`.
 """
-trigger!(b::FSMBehavior, event) = _mutex_call(onevent, b.agent, b, b.state, event)
+function trigger!(b::FSMBehavior, event)
+  task_local_storage(HANDLING_EVENT, true) do
+    _mutex_call(onevent, b.agent, b, b.state, event)
+  end
+end
+
+_handling_event() = get(task_local_storage(), HANDLING_EVENT, false)::Bool
 
 """
     after(action, b::FSMBehavior, delay)
