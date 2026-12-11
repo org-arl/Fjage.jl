@@ -92,9 +92,34 @@ end)
 ```
 
 `fetch(b)` does not wait. It throws an `ArgumentError` if the request has not ended,
-so check `isready(b)` first. The value is `nothing` if the request was stopped, or
-timed out without the block being called. If the block threw an error, `fetch(b)`
-throws it.
+so check `isready(b)` first. If the block threw an error, `fetch(b)` throws it.
+
+`isready(b)` is also `true` once the request has timed out or has been stopped. The
+value that `fetch(b)` gives is then:
+
+| Outcome | Value of `fetch(b)` |
+|---|---|
+| Stopped with `stop(b)` | `nothing` |
+| Timeout with `ontimeout = :warn` or `:ignore` | `nothing` |
+| Timeout with `ontimeout = :call` | Value of the block, called with `nothing` |
+| Timeout with `ontimeout = f` | Value of `f()` |
+
+In the example above, a timeout therefore calls `update()` with `nothing`. With
+`:warn` or `:ignore`, a timeout cannot be told apart from a block that returned
+`nothing`. To tell them apart, use `:call` or a function, and return a value that the
+block does not return for a reply:
+
+```julia
+b = request(device, TemperatureReq(); ontimeout = () -> missing) do rsp
+  rsp.temperature
+end
+
+add(a, TickerBehavior(1000) do a, t
+  isready(b) || return
+  temperature = fetch(b)
+  ismissing(temperature) ? warn_no_reading(a) : update(a, temperature)
+end)
+```
 
 A request has priority over the other behaviors of the agent for its reply. This
 holds for the blocking `request()` too. A `MessageBehavior` or a call to `receive()`
@@ -132,6 +157,11 @@ whether the block is waiting for it or not. Replies that the block did not read 
 handed back to the agent when the block ends, in the order they arrived, and are
 then processed like any other message. `isready(b)` and `fetch(b)` give the value of
 the block once it has ended, as for a request with a single reply.
+
+A block keeps at most 256 unread replies. If more arrive before the block reads them,
+the oldest are dropped. The queue of the agent holds 256 messages too, and drops its
+oldest messages when it is full. Replies handed back by a block are the oldest in the
+queue, so they are the first to be dropped if the queue is full.
 
 The block runs like the function of a `CoroutineBehavior`. The agent is locked while
 it runs, and unlocked while it waits in `receive(b, ...)`. `stop(b)` ends the block at

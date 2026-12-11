@@ -401,6 +401,23 @@ end
   shutdown(c)
 end
 
+@testset "limit on unread replies (agent)" begin
+  c, a = rtcontainer()
+  steps = Fjage.MAX_QUEUE_LEN + 44
+  got = Channel{Any}(1)
+  send(a, rtreq(steps)) do b
+    sleep(1.0)
+    oldest = receive(b, RTNtf)
+    kept = 1
+    while receive(b) !== nothing
+      kept += 1
+    end
+    put!(got, (oldest.step, kept))
+  end
+  @test take!(got) == (steps + 2 - Fjage.MAX_QUEUE_LEN, Fjage.MAX_QUEUE_LEN)
+  shutdown(c)
+end
+
 @testset "request priority over later listeners (agent)" begin
   c, a = rtcontainer()
   worker = c.agents["worker"]
@@ -413,17 +430,19 @@ end
     req -> @async(put!(got, request(a, req, 5000))),
     req -> @async(put!(got, request(a, req, BareMessage, 5000)))
   )
+  listening(pred) = lock(() -> any(l -> pred(l[1]), a._listeners), a._processmsg)
   for start ∈ starters
     req = rtreq(0, "nobody")
     start(req)
-    sleep(0.1)
+    @test rtwait(() -> listening(filt -> filt isa Fjage.Reply))
     later = add(a, MessageBehavior((a, b, msg) -> put!(taken, msg), BareMessage))
-    sleep(0.1)
+    @test rtwait(() -> listening(filt -> filt === BareMessage))
     reply(req)
     rsp = take!(got)
     @test rsp isa BareMessage
     @test rsp.inReplyTo == req.messageID
     stop(later)
+    @test rtwait(() -> !listening(filt -> filt === BareMessage || filt isa Fjage.Reply))
   end
   @test !isready(taken)
   shutdown(c)
