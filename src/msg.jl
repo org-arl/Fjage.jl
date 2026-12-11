@@ -1,4 +1,4 @@
-export Performative, Message, GenericMessage, @message, registermessage, classname, clone, ParameterReq, ParameterRsp, set!
+export Performative, Message, BareMessage, GenericMessage, @message, registermessage, classname, clone, ParameterReq, ParameterRsp, set!
 
 # global variables
 const _messageclasses = Dict{String,DataType}()
@@ -193,16 +193,22 @@ end
 # helper function to see if a message matches a filter
 function _matches(filt, msg)
   (msg === nothing || filt === nothing) && return true
-  if typeof(filt) == DataType
-    return typeof(msg) <: filt
+  if filt isa Type
+    return msg isa filt
   elseif typeof(filt) <: Message
     return msg.inReplyTo == filt.messageID
   elseif typeof(filt) <: AbstractString
     return msg.inReplyTo == filt
   elseif typeof(filt) <: Function
-    return filt(msg)
+    return Base.invokelatest(filt, msg)
   end
   false
+end
+
+function _expect(rsp, ::Type{T}) where T
+  rsp isa T && return rsp
+  rsp === nothing || @debug "Ignored reply $(rsp), expected $(T)"
+  nothing
 end
 
 # check if T is Symbol or a Union type that includes Symbol
@@ -297,8 +303,21 @@ function Base.show(io::IO, msg::Message)
   print(io, s)
 end
 
-# concrete message without data
-@message "org.arl.fjage.Message" struct _Message end
+"""
+    BareMessage
+
+Message with the standard message fields and no data, such as a plain `AGREE`,
+`REFUSE` or `FAILURE` reply. It is the concrete type of the messages created by
+`Message()`, and corresponds to the Java class `org.arl.fjage.Message`.
+
+# Examples
+
+```julia-repl
+julia> Message(Performative.AGREE) isa BareMessage
+true
+```
+"""
+@message "org.arl.fjage.Message" struct BareMessage end
 
 "Generic message type that can carry arbitrary name-value pairs as data."
 Base.@kwdef mutable struct GenericMessage{T} <: Message
@@ -389,8 +408,8 @@ Create a message with just a performative (`perf`) and no data. If the performat
 is not specified, it defaults to INFORM. If the inreplyto is specified, the message
 `inReplyTo` and `recipient` fields are set accordingly.
 """
-Message(perf::Symbol=Performative.INFORM) = _Message(performative=perf)
-Message(inreplyto::Message, perf::Symbol=Performative.INFORM) = _Message(performative=perf, inReplyTo=inreplyto.messageID, recipient=inreplyto.sender)
+Message(perf::Symbol=Performative.INFORM) = BareMessage(performative=perf)
+Message(inreplyto::Message, perf::Symbol=Performative.INFORM) = BareMessage(performative=perf, inReplyTo=inreplyto.messageID, recipient=inreplyto.sender)
 
 "Parameter request message."
 @message "org.arl.fjage.param.ParameterReq" struct ParameterReq

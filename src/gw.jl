@@ -78,13 +78,20 @@ _isclosed(gw::Gateway) = gw.link.state === :closed
 
 function _deliver(gw::Gateway, msg::Message, relay::Bool)
   lock(gw.msgqueue_lock) do
-    for (idx, (task, _)) ∈ pairs(gw.tasks_waiting_for_msg)
+    waiting = gw.tasks_waiting_for_msg
+    idx = 1
+    while idx ≤ length(waiting)
       # Check if message matches the filter. This has to happen on the receiver
-      # task because this task may run in a different world age.
-      schedule(task, (current_task(), msg))
-      if wait()
-        deleteat!(gw.tasks_waiting_for_msg, idx)
-        return
+      # task because this task may run in a different world age. The receiver
+      # replies true if it took the message, false if it did not, and nothing
+      # if its filter threw and it has stopped waiting.
+      schedule(waiting[idx][1], (current_task(), msg))
+      taken = wait()
+      if taken === false
+        idx += 1
+      else
+        deleteat!(waiting, idx)
+        taken === true && return
       end
     end
     push!(gw.msgqueue, msg)
@@ -354,12 +361,17 @@ whose `inReplyTo` field is set to the `msgID` of the specified message is retrie
 it is a message ID (a string), any message whose `inReplyTo` field is set to it is
 retrieved. If it is a function, it must take in a message and return `true` or `false`.
 A message for which it returns `true` is retrieved.
+
+If the filter is a message type `T`, which may be a union of message types, the
+result is known to be a `Union{T,Nothing}`.
 """
 receive(gw::Gateway, timeout::Int=0) = receive(gw, msg->true, timeout)
+receive(gw::Gateway, filt, timeout=0) = _receive(gw, filt, timeout)
+receive(gw::Gateway, ::Type{T}, timeout=0) where T = _receive(gw, T, timeout)::Union{T,Nothing}
 
 const receive_counter = Threads.Atomic{Int}(0)
 
-function receive(gw::Gateway, filt, timeout=0)
+function _receive(gw::Gateway, filt, timeout)
   receive_id = (receive_counter[] += 1)
   maybe_msg = lock(gw.msgqueue_lock) do
     _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
@@ -398,28 +410,38 @@ function receive(gw::Gateway, filt, timeout=0)
     isnothing(woken) && return nothing
     woken isa FjageError && throw(woken)
     delivery_task, msg = woken
-    if _matches(filt, msg)
-      schedule(delivery_task, true)
-      return msg
-    else
-      schedule(delivery_task, false)
+    matched = try
+      _matches(filt, msg)
+    catch
+      schedule(delivery_task, nothing)
+      rethrow()
     end
+    schedule(delivery_task, matched)
+    matched && return msg
   end
 end
 
 """
     rsp = request(gw, msg[, timeout])
+    rsp = request(gw, msg, T[, timeout])
 
 Send a request via the gateway to the specified agent, and wait for a response. The response is returned.
 The `recipient` field of the request message (`msg`) must be populated with an agentID. The timeout
 is specified in milliseconds, and defaults to the gateway's default timeout (1 second
 unless configured). Returns `nothing` if no response arrives within the timeout. Throws
 `GatewayClosedError` if the gateway is closed, or closes while waiting.
+
+If a message type `T` is specified, the result is known to be a `Union{T,Nothing}`.
+`T` may be a union of message types. A response that is not of type `T` is discarded,
+and `nothing` is returned. To tell such a response from a timeout, include its type
+in `T`, for example `Union{MyRsp,BareMessage}`.
 """
 function request(gw::Gateway, msg, timeout=gw.timeout[])
   send(gw, msg) || throw(GatewayClosedError("gateway is closed"))
   receive(gw, msg, timeout)
 end
+
+request(gw::Gateway, msg, ::Type{T}, timeout=gw.timeout[]) where T = _expect(request(gw, msg, timeout), T)
 
 """
     flush(gw)
