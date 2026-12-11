@@ -75,6 +75,15 @@ end
 
 Fjage.params(::CTParamAgent) = ["speed" => :speed, "count" => :count]
 
+# agent whose setter rejects negative values and whose getter fails
+@agent struct CTFaultyAgent
+  level::Int = 1
+end
+
+Fjage.params(::CTFaultyAgent) = ["level" => :level, "broken" => :broken]
+Fjage.set(a::CTFaultyAgent, ::Val{:level}, v) = v < 0 ? error("negative level") : (a.level = v)
+Fjage.get(a::CTFaultyAgent, ::Val{:broken}) = error("broken getter")
+
 function ctparam(from::Agent; kwargs...)
   request(from, ParameterReq(; recipient=AgentID("params"), kwargs...), 5000)
 end
@@ -466,4 +475,34 @@ end
   rsp = ctparam(client; param="count", value="many")
   @test rsp.value === 0
   shutdown(c)
+end
+
+@testset "parameter exceptions" begin
+  logger = Test.TestLogger(min_level=Base.CoreLogging.Warn)
+  Base.CoreLogging.with_logger(logger) do
+    c = Container()
+    start(c)
+    a = CTFaultyAgent()
+    client = CTAgent()
+    add(c, "params", a)
+    add(c, "client", client)
+    # a setter that succeeds logs nothing
+    rsp = ctparam(client; param="level", value=3)
+    @test rsp.value === 3
+    @test isempty(logger.logs)
+    # an exception in a setter is logged, and the parameter is unchanged
+    rsp = ctparam(client; param="level", value=-1)
+    @test rsp.value === 3
+    @test a.level === 3
+    @test length(logger.logs) == 1
+    @test logger.logs[1].level == Base.CoreLogging.Warn
+    @test occursin("negative level", logger.logs[1].message)
+    empty!(logger.logs)
+    # an exception in a getter is logged
+    rsp = ctparam(client; param="broken")
+    @test rsp !== nothing
+    @test length(logger.logs) == 1
+    @test occursin("broken getter", logger.logs[1].message)
+    shutdown(c)
+  end
 end
