@@ -69,12 +69,12 @@ function Fjage.init(a::CTInitAgent)
   a.resetok = agent(b) === nothing
 end
 
-@agent struct CTParamAgent
+@agent struct CTFieldAgent
   speed::Float64 = 1500.0
   count::Int = 0
 end
 
-Fjage.params(::CTParamAgent) = ["speed" => :speed, "count" => :count]
+Fjage.params(::CTFieldAgent) = ["speed" => :speed, "count" => :count]
 
 # agent whose setter rejects negative values and whose getter fails
 @agent struct CTFaultyAgent
@@ -463,7 +463,7 @@ end
 @testset "parameters" begin
   c = Container()
   start(c)
-  a = CTParamAgent()
+  a = CTFieldAgent()
   client = CTAgent()
   add(c, "params", a)
   add(c, "client", client)
