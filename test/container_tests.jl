@@ -2,6 +2,7 @@
 
 using Test
 using Fjage
+import Logging
 
 # wait for a predicate to become true, with a generous timeout for slow CI machines
 waitfor(pred; timeout=10.0) = timedwait(() -> pred() === true, timeout; pollint=0.01) === :ok
@@ -429,7 +430,7 @@ end
 end
 
 @testset "logerror" begin
-  @test_logs (:warn, r"boom") Fjage.logerror(() -> error("boom"); level=Base.CoreLogging.Warn)
+  @test_logs (:warn, r"boom") Fjage.logerror(() -> error("boom"); level=Logging.Warn)
   @test_logs (:error, r"^\[src\] .*boom"s) Fjage.logerror(() -> error("boom"), "src")
 end
 
@@ -484,8 +485,8 @@ end
 end
 
 @testset "parameter exceptions" begin
-  logger = Test.TestLogger(min_level=Base.CoreLogging.Warn)
-  Base.CoreLogging.with_logger(logger) do
+  logger = Test.TestLogger(min_level=Logging.Warn)
+  Logging.with_logger(logger) do
     c = Container()
     start(c)
     a = CTFaultyAgent()
@@ -499,7 +500,7 @@ end
     @test rsp.value === 3
     @test a.level === 3
     @test length(logger.logs) == 1
-    @test logger.logs[1].level == Base.CoreLogging.Warn
+    @test logger.logs[1].level == Logging.Warn
     @test occursin("negative level", logger.logs[1].message)
     empty!(logger.logs)
     rsp = ctparam(client; param="broken")
@@ -511,8 +512,8 @@ end
 end
 
 @testset "typed setters" begin
-  logger = Test.TestLogger(min_level=Base.CoreLogging.Warn)
-  Base.CoreLogging.with_logger(logger) do
+  logger = Test.TestLogger(min_level=Logging.Warn)
+  Logging.with_logger(logger) do
     c = Container()
     start(c)
     a = CTSetterAgent()
@@ -531,9 +532,9 @@ end
       empty!(logger.logs)
     end
     @test ctparam(client; param="mode", value=2).value == "mode 2"
-    @test ctparam(client; param="mode", value="fast").value == "fast"
     @test ctparam(client; param="mode", value=3.0).value == "mode 3"
-    @test ctparam(client; param="mode", value=3.5).value == "mode 3"
+    @test ctparam(client; param="mode", value="fast").value == "fast"
+    @test ctparam(client; param="mode", value=3.5).value == "fast"
     @test isempty(logger.logs)
     shutdown(c)
   end

@@ -732,6 +732,7 @@ Log current exception with a stack trace, at log level `level`.
 function logerror(src=nothing; level=Logging.Error)
   io = IOBuffer()
   src === nothing || print(io, "[$src] ")
+  # Base.show_exception_stack is a Julia internal that may change between Julia versions
   Base.show_exception_stack(IOContext(io, :limit => true), current_exceptions())
   @logmsg level String(take!(io))
 end
@@ -2087,6 +2088,8 @@ function _setters(a::Agent, p, ndx...)
   [(q, m) for q ∈ (Val(p), p) for m ∈ methods(set, [typeof(a), typeof(q), typeof.(ndx)..., Any])]
 end
 
+# relies on Julia internals that may change between Julia versions: Method.sig,
+# Base.unwrap_unionall and TypeVar.ub
 function _valuetype(m::Method)
   T = Base.unwrap_unionall(m.sig).parameters[end]
   T isa TypeVar ? T.ub : T
