@@ -286,42 +286,61 @@ function _b64toarray(v)
   end
 end
 
-# creates a message object from a JSON representation of the object
-function _inflate(json)
-  function inflate_recursively!(d)
-    for (k, v) ∈ d
-      if typeof(v) <: JSON.Object && haskey(v, "clazz") && startswith(v["clazz"], "[")
-        v = _b64toarray(v)
-      end
-      if typeof(v) <: Array && length(v) > 0
-        t = typeof(v[1])
-        v = Array{t}(v)
-        kcplx = k * "__isComplex"
-        if haskey(d, kcplx) && d[kcplx]
-          v = Array{Complex{t}}(reinterpret(Complex{t}, v))
-          delete!(d, kcplx)
-        end
-      end
-      d[k] = typeof(v) <: JSON.Object ? inflate_recursively!(v) : v
+_decode(v) = v
+_decode(v::Vector{Any}) = _narrow(map!(_decode, v, v))
+
+function _decode(d::JSON.Object)
+  clazz = get(d, "clazz", nothing)
+  clazz isa AbstractString && startswith(clazz, "[") && return _b64toarray(d)
+  for (k, v) ∈ d
+    w = _decode(v)
+    if w isa Vector{<:Real} && iseven(length(w)) && get(d, k * "__isComplex", false) === true
+      w = Vector(reinterpret(Complex{eltype(w)}, w))
+      delete!(d, k * "__isComplex")
     end
-    d
+    w === v || (d[k] = w)
   end
-  clazz = json["clazz"]
-  data = inflate_recursively!(json["data"])
-  obj = _messageclass_lookup(clazz)()
-  for (k, v) ∈ data
-    if k == "sender" || k == "recipient"
-      v = AgentID(v)
-    elseif k == "perf"
-      k = "performative"
-      v = Symbol(v)
-    elseif k == "msgID"
-      k = "messageID"
-    end
-    trysetproperty!(obj, Symbol(k), v)
-  end
-  obj
+  d
 end
+
+function _narrow(v::Vector{Any})
+  isempty(v) && return v
+  T = mapreduce(typeof, _commontype, v)
+  T === Any ? v : convert(Vector{T}, v)
+end
+
+function _commontype(S, T)
+  S === T && return S
+  S <: Union{Int64,Float64} && T <: Union{Int64,Float64} ? Float64 : Any
+end
+
+_jsonkey(name::Symbol) = name === :performative ? "perf" : name === :messageID ? "msgID" : String(name)
+_fieldname(key) = key == "perf" ? :performative : key == "msgID" ? :messageID : Symbol(key)
+
+@generated function _fill!(msg::T, data) where {T<:Message}
+  sets = map(fieldnames(T), fieldtypes(T)) do name, F
+    key = _jsonkey(name)
+    :(haskey(data, $key) && _setfield!(msg, $(QuoteNode(name)), $F, data[$key]))
+  end
+  quote
+    $(sets...)
+    msg
+  end
+end
+
+function _fill!(msg::GenericMessage, data)
+  for (k, v) ∈ data
+    name = _fieldname(k)
+    if name !== :__data__ && hasfield(typeof(msg), name)
+      _setfield!(msg, name, fieldtype(typeof(msg), name), v)
+    else
+      msg.__data__[name] = v
+    end
+  end
+  msg
+end
+
+_inflate(json) = _fill!(_messageclass_lookup(json["clazz"])(), _decode(json["data"]))
 
 """
     send(gw, msg)

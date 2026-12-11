@@ -114,7 +114,7 @@ end
 # arrives in time, or the error the link closed with. Returns nothing if the link is
 # closed, or closes without an error.
 function _ask(link::Link, rq, timeout)
-  id = string(uuid4())
+  id = _newid()
   q = Query(JSON.json(merge!(JsonObject("id" => id), rq)))
   _post(link, id, q) || return nothing
   try

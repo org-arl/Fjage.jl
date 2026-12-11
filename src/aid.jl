@@ -110,6 +110,7 @@ Base.:<<(aid::AgentID, msg) = request(aid, msg)
 
 """
     get(aid[, param]; index=-1, timeout)
+    get(aid, param, T; index=-1, timeout)
 
 Get the value of parameter `param` from the agent. If `param` is not specified (or is
 `nothing`), a dictionary of all parameters reported by the agent is returned. The
@@ -121,12 +122,19 @@ Returns `nothing` only if the agent reports the parameter with no value. Throws
 `FjageTimeoutError` if the agent does not respond in time, and `ProtocolError` if the
 response is not a `ParameterRsp`.
 
+If a type `T` is specified, the value is converted to a `T` in the same way as a
+message field of that type, and the result is known to be a `T`. Throws
+`ProtocolError` if the value cannot be converted, or if the agent reports the
+parameter with no value and `T` does not include `Nothing`.
+
 # Examples
 
 ```julia-repl
 julia> shell = agentforservice(gw, "org.arl.fjage.shell.Services.SHELL");
 julia> get(shell, "language")
 "Groovy"
+julia> get(shell, "language", Symbol)
+:Groovy
 ```
 """
 function Base.get(aid::AgentID, param=nothing; index=-1, timeout=_timeout(getfield(aid, :owner)))
@@ -138,8 +146,13 @@ function Base.get(aid::AgentID, param=nothing; index=-1, timeout=_timeout(getfie
   _paramvalue(rsp, string(param))
 end
 
+function Base.get(aid::AgentID, param, ::Type{T}; index=-1, timeout=_timeout(getfield(aid, :owner))) where T
+  _typed(T, get(aid, param; index, timeout), param, "is")
+end
+
 """
     set!(aid, param, value; index=-1, timeout)
+    set!(aid, param, value, T; index=-1, timeout)
 
 Set parameter `param` of the agent to `value`, and return the value reported by the
 agent. The reported value may differ from the requested one, for example if the agent
@@ -148,11 +161,29 @@ adjusts it. The `index` and `timeout` are as in `get(aid, param)`.
 Throws `ParameterUnavailableError` if the agent's response does not contain the
 parameter, `FjageTimeoutError` if the agent does not respond in time, and
 `ProtocolError` if the response is not a `ParameterRsp`.
+
+If a type `T` is specified, the reported value is converted to a `T` as in
+`get(aid, param, T)`. A `ProtocolError` for a value that cannot be converted is
+thrown after the parameter has been set.
 """
 function set!(aid::AgentID, param, value; index=-1, timeout=_timeout(getfield(aid, :owner)))
   param === nothing && throw(ArgumentError("parameter name must be specified"))
   rsp = _paramrequest(aid, ParameterReq(; param=string(param), value, index), timeout)
   _paramvalue(rsp, string(param))
+end
+
+function set!(aid::AgentID, param, value, ::Type{T}; index=-1, timeout=_timeout(getfield(aid, :owner))) where T
+  _typed(T, set!(aid, param, value; index, timeout), param, "was set to")
+end
+
+function _typed(::Type{T}, v, param, verb) where T
+  if v !== nothing || Nothing <: T
+    try
+      return _fromjson(T, v)::T
+    catch
+    end
+  end
+  throw(ProtocolError("parameter $param $verb $(repr(v)), not a $T"))
 end
 
 function _paramrequest(aid::AgentID, req, timeout)
