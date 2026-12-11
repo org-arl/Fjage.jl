@@ -88,7 +88,7 @@ function action(b::CoroutineBehavior)
         _wait_for_restart(b)
         done(b) || _mutex_call(b.action, b.agent, b)
     catch ex
-        ex isa FjageInterruptException || logerror(b.agent)
+        ex isa FjageInterruptException || reconnect(container(b.agent), ex) || logerror(b.agent)
     end
     b.done = true
     b.task = nothing
