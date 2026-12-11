@@ -2123,22 +2123,21 @@ function _paramreq_action(a::Agent, b::MessageBehavior, msg::ParameterReq)
   ndx = something(msg.index, -1)
   plist = ndx < 0 ? params(a) : params(a, ndx)
   req = Tuple{String,Symbol,Any}[]
-  if msg.param === nothing
+  preqs = something(msg.requests, ())
+  if msg.param === nothing && isempty(preqs)
     push!(req, ("title", :title, nothing))
     push!(req, ("description", :description, nothing))
     for kv ∈ plist
       _isunlisted(a, kv[2], ndx) || push!(req, (kv..., nothing))
     end
   else
-    rr = _resolve(plist, msg.param, ndx)
-    rr === nothing || push!(req, (rr[1], rr[2], msg.value))
-    let preqs = msg.requests
-      if preqs !== nothing
-        for r ∈ preqs
-          rr = _resolve(plist, r["param"], ndx)
-          rr === nothing || push!(req, (rr[1], rr[2], "value" ∈ keys(r) ? r["value"] : nothing))
-        end
-      end
+    if msg.param !== nothing
+      rr = _resolve(plist, msg.param, ndx)
+      rr === nothing || push!(req, (rr[1], rr[2], msg.value))
+    end
+    for r ∈ preqs
+      rr = _resolve(plist, r["param"], ndx)
+      rr === nothing || push!(req, (rr[1], rr[2], "value" ∈ keys(r) ? r["value"] : nothing))
     end
   end
   # perform requests

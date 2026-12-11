@@ -68,6 +68,17 @@ function Fjage.init(a::CTInitAgent)
   a.resetok = agent(b) === nothing
 end
 
+@agent struct CTParamAgent
+  speed::Float64 = 1500.0
+  count::Int = 0
+end
+
+Fjage.params(::CTParamAgent) = ["speed" => :speed, "count" => :count]
+
+function ctparam(from::Agent; kwargs...)
+  request(from, ParameterReq(; recipient=AgentID("params"), kwargs...), 5000)
+end
+
 function ctsend(from::Agent, to, x)
   msg = CTMsg(x=x)
   msg.recipient = to isa AgentID ? to : AgentID(to)
@@ -426,5 +437,26 @@ end
   @test_throws ArgumentError reset(fsm)
   @test waitfor(() -> agent(fsm) === nothing)
   reset(fsm)
+  shutdown(c)
+end
+
+@testset "parameters" begin
+  c = Container()
+  start(c)
+  a = CTParamAgent()
+  client = CTAgent()
+  add(c, "params", a)
+  add(c, "client", client)
+  # requests without a param are honored
+  rsp = ctparam(client; requests=[Dict{String,Any}("param" => "speed", "value" => 340.0), Dict{String,Any}("param" => "count")])
+  @test rsp.param == "speed"
+  @test rsp.value === 340.0
+  @test rsp.values == Dict("count" => 0)
+  @test a.speed === 340.0
+  # no param and no requests lists all parameters
+  rsp = ctparam(client)
+  @test rsp.param == "title"
+  @test rsp.values["speed"] === 340.0
+  @test rsp.values["count"] === 0
   shutdown(c)
 end
