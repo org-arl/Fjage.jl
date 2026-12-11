@@ -8,9 +8,10 @@ mutable struct CoroutineBehavior <: Behavior
     priority::Int
 
     action::Any
-    control_task::Union{Nothing, Task}
-    action_task::Union{Nothing, Task}
+    task::Union{Nothing,Task}
 end
+
+struct StoppedDuringDelay <: Exception end
 
 """
     CoroutineBehavior(action)
@@ -20,7 +21,12 @@ Create a behavior which allows for explicit interruptions.
 The given function `action(a::Agent, b::Behavior)` is called exactly once at the
 earliest available opportunity. The behavior may explicitly interrupt itself by
 calling `delay(b, millis)`, which immediately blocks the behavior for
-`millis` milliseconds.
+`millis` milliseconds. The agent is locked while `action` runs, and unlocked
+during each delay.
+
+If the behavior is stopped using `stop(b)`, the delay in progress (or the next
+call to `delay`) ends the action: the rest of `action` is skipped, but its
+`finally` blocks run.
 
 # Examples:
 ```julia
@@ -44,31 +50,20 @@ function CoroutineBehavior(action)
         false,   # done
         0,       # priority
         action,  # action
-        nothing, # control_task
-        nothing, # action_task
+        nothing, # task
     )
 end
 
 function action(b::CoroutineBehavior)
-    b.control_task = current_task()
-    b.action_task = Task() do
-        logerror(b.agent) do
-            b.action(b.agent, b)
-        end
-        b.done = true
-        yieldto(b.control_task)
-    end
-    logerror(b.agent) do
-        while !b.done
-            _wait_for_restart(b)
-            _mutex_call(b.agent) do agent
-                yieldto(b.action_task)
-            end
-        end
+    b.task = current_task()
+    try
+        _wait_for_restart(b)
+        done(b) || _mutex_call(b.action, b.agent, b)
+    catch ex
+        ex isa StoppedDuringDelay || logerror(b.agent)
     end
     b.done = true
-    b.control_task = nothing
-    b.action_task = nothing
+    b.task = nothing
     _remove_behavior!(b.agent, b)
     b.agent = nothing
 end
@@ -79,13 +74,27 @@ end
 Block the behavior for `millis` milliseconds.
 
 Unlike `block()`, this function blocks immediately and only resumes once the
-block has expired. Unlike `Base.sleep()`, this function releases the lock on the
-behavior's agent.
+block has expired or the behavior is restarted using `restart(b)`. Unlike
+`Base.sleep()`, this function releases the lock on the behavior's agent while
+it waits, and takes the lock again before it returns.
+
+If the behavior is stopped using `stop(b)`, this function does not return.
+Instead, it ends the behavior's action by throwing an exception that the
+behavior handles, so that `finally` blocks in the action run.
+
+This function may only be called from within the behavior's action, and throws
+an `ArgumentError` if called from any other task.
 """
 function delay(b::CoroutineBehavior, millis)
-    if current_task() != b.action_task
-        @error "delay(::CoroutineBehavior, t) has been called outside of the appropriate action context!"
-    end
+    current_task() === b.task || throw(ArgumentError("delay() called outside the action of the CoroutineBehavior"))
+    a = b.agent
     block(b, millis)
-    yieldto(b.control_task)
+    unlock(a._lock)
+    try
+        _wait_for_restart(b)
+    finally
+        lock(a._lock)
+    end
+    done(b) && throw(StoppedDuringDelay())
+    nothing
 end
