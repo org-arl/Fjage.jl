@@ -710,30 +710,30 @@ _deliver(c::SlaveContainer, msg::Message) = _deliver(c, msg, true)
 ### stacktrace pretty printing & auto-reconnection
 
 """
-    logerror(f::Function)
-    logerror(f::Function, src)
+    logerror(f::Function; level=Logging.Error)
+    logerror(f::Function, src; level=Logging.Error)
 
-Run function `f()` and log any errors that occur.
+Run function `f()` and log any errors that occur, at log level `level`.
 """
-function logerror(f::Function, src=nothing)
+function logerror(f::Function, src=nothing; level=Logging.Error)
   try
     f()
   catch
-    logerror(src)
+    logerror(src; level)
   end
 end
 
 """
-    logerror()
-    logerror(src)
+    logerror(; level=Logging.Error)
+    logerror(src; level=Logging.Error)
 
-Log current exception with a stack trace.
+Log current exception with a stack trace, at log level `level`.
 """
-function logerror(src=nothing)
+function logerror(src=nothing; level=Logging.Error)
   io = IOBuffer()
   src === nothing || print(io, "[$src] ")
   Base.show_exception_stack(IOContext(io, :limit => true), current_exceptions())
-  @error String(take!(io))
+  @logmsg level String(take!(io))
 end
 
 reconnect(::Nothing, ex) = false
