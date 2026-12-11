@@ -122,7 +122,8 @@ end)
 reply that matches the type or the filter function given, skips replies that do not
 match, and returns `nothing` only on timeout. Every reply to the request that arrives
 before the block ends belongs to the block. Replies that the block did not read are
-put back in the queue of the gateway when the block ends.
+put back in the queue of the gateway when the block ends. A block keeps at most 256
+unread replies. If more arrive before the block reads them, the oldest are dropped.
 
 An error thrown by a block fails its task, and the gateway does not log it. The error
 is seen by `wait(t)` or `fetch(t)`. If nothing waits for the task, wrap the call in

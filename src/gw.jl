@@ -585,6 +585,9 @@ Every reply to the request that arrives before the block ends belongs to the blo
 Replies that the block did not read are put back in the queue of the gateway when
 the block ends.
 
+At most $(MAX_QUEUE_LEN) unread replies are kept. If more arrive before the block
+reads them, the oldest are dropped.
+
 `fetch(task)` gives the value of the block. An error thrown by the block fails the
 task, and is not logged, so wrap the call in `errormonitor()` if nothing waits for
 the task. If the gateway is closed while the block waits for a reply, `receive(c, ...)`
