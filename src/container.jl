@@ -786,6 +786,7 @@ macro agent(sdef)
     push!(fields, :(_lock::ReentrantLock = ReentrantLock()))
     push!(fields, :(_behaviors_lock::ReentrantLock = ReentrantLock()))
     push!(fields, :(_started::Bool = false))
+    push!(fields, :(_running::Set{Fjage.Behavior} = Set{Fjage.Behavior}()))
     :( Base.@kwdef mutable struct $T <: $P; $(fields...); end ) |> esc
   elseif @capture(sdef, struct T_ fields__ end)
     push!(fields, :(_aid::Union{Fjage.AgentID,Nothing} = nothing))
@@ -797,6 +798,7 @@ macro agent(sdef)
     push!(fields, :(_lock::ReentrantLock = ReentrantLock()))
     push!(fields, :(_behaviors_lock::ReentrantLock = ReentrantLock()))
     push!(fields, :(_started::Bool = false))
+    push!(fields, :(_running::Set{Fjage.Behavior} = Set{Fjage.Behavior}()))
     :( Base.@kwdef mutable struct $T <: Fjage.Agent; $(fields...); end ) |> esc
   else
     @error "Bad agent definition"
@@ -1320,6 +1322,7 @@ Base.show(io::IO, b::Behavior) = print(io, typeof(b), "/", name(b.agent))
 function _add_behavior!(a::Agent, b::Behavior)
   lock(a._behaviors_lock) do
     push!(a._behaviors, b)
+    a._started && push!(a._running, b)
     a._started
   end
 end
@@ -1340,9 +1343,23 @@ _mark_started(a::Agent) = lock(() -> a._started = true, a._behaviors_lock)
 function _start_behaviors(a::Agent)
   bs = lock(a._behaviors_lock) do
     a._started = true
+    union!(a._running, a._behaviors)
     collect(a._behaviors)
   end
-  foreach(b -> @async(action(b)), bs)
+  foreach(b -> _launch(a, b), bs)
+end
+
+function _launch(a::Agent, b::Behavior)
+  @async try
+    action(b)
+  finally
+    lock(() -> delete!(a._running, b), a._behaviors_lock)
+  end
+end
+
+function _isrunning(b::Behavior)
+  a = b.agent
+  a !== nothing && lock(() -> b ∈ a._running, a._behaviors_lock)
 end
 
 """
@@ -1356,7 +1373,7 @@ function add(a::Agent, b::Behavior)
   (c === nothing || !isrunning(c)) && throw(ArgumentError("Agent not running"))
   b.agent = a
   @debug "Add $(typeof(b)) to agent $(a._aid)"
-  _add_behavior!(a, b) && @async action(b)
+  _add_behavior!(a, b) && _launch(a, b)
   b
 end
 
@@ -1468,9 +1485,12 @@ end
     reset(b::Behavior)
 
 Resets a behavior that has ended, so that it may be reused later by adding it to
-an agent. A behavior that is still running must not be reset.
+an agent. Throws an `ArgumentError` if the behavior is still running. A behavior
+that is stopped or done ends at its next opportunity, and has ended once `agent(b)`
+returns `nothing`.
 """
 function reset(b::Behavior)
+  _isrunning(b) && throw(ArgumentError("Behavior is still running"))
   b.agent === nothing || _remove_behavior!(b.agent, b)
   t = b.timer
   t === nothing || close(t)

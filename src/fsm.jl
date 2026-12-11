@@ -102,6 +102,7 @@ done(b::FSMBehavior) = b.state == FINAL
 stop(b::FSMBehavior) = nextstate!(b, FINAL)
 
 function reset(b::FSMBehavior)
+  _isrunning(b) && throw(ArgumentError("Behavior is still running"))
   for waker ∈ b.wakers
     stop(waker)
   end

@@ -56,6 +56,18 @@ function Fjage.onenter(a::Agent, b::CTFSM, ::typeof(CT_S2))
   end
 end
 
+# agent that adds a behavior and resets it before the agent has started
+@agent struct CTInitAgent
+  resetok::Bool = false
+end
+
+function Fjage.init(a::CTInitAgent)
+  b = CyclicBehavior((a, b) -> nothing)
+  add(a, b)
+  reset(b)
+  a.resetok = agent(b) === nothing
+end
+
 function ctsend(from::Agent, to, x)
   msg = CTMsg(x=x)
   msg.recipient = to isa AgentID ? to : AgentID(to)
@@ -224,6 +236,7 @@ end
   @test waitfor(() -> done(b))
   @test b.log == [:S1, :S2]
   @test state(b) == Fjage.FINAL
+  @test waitfor(() -> agent(b) === nothing)
   # reset makes the FSM reusable
   reset(b)
   @test state(b) == Fjage.INIT
@@ -388,4 +401,30 @@ end
 @testset "logerror" begin
   @test_logs (:warn, r"boom") Fjage.logerror(() -> error("boom"); level=Base.CoreLogging.Warn)
   @test_logs (:error, r"^\[src\] .*boom"s) Fjage.logerror(() -> error("boom"), "src")
+end
+
+@testset "reset" begin
+  c = Container()
+  a = CTAgent()
+  early = CTInitAgent()
+  add(c, a)
+  add(c, early)
+  start(c)
+  @test early.resetok
+  b = CyclicBehavior((a, b) -> block(b))
+  add(a, b)
+  @test waitfor(() -> isblocked(b))
+  @test_throws ArgumentError reset(b)
+  stop(b)
+  @test waitfor(() -> agent(b) === nothing)
+  reset(b)
+  @test !done(b)
+  add(a, b)
+  @test waitfor(() -> isblocked(b))
+  fsm = CTFSM()
+  add(a, fsm)
+  @test_throws ArgumentError reset(fsm)
+  @test waitfor(() -> agent(fsm) === nothing)
+  reset(fsm)
+  shutdown(c)
 end
