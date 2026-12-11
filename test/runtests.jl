@@ -4,11 +4,29 @@ using Base64
 import Sockets
 
 
+function waitformaster(; timeout=60.0)
+  deadline = time() + timeout
+  while time() < deadline
+    try
+      gw = Gateway("localhost", 5081)
+      try
+        agentforservice(gw, "org.arl.fjage.shell.Services.SHELL", 1000) === nothing || return
+      finally
+        close(gw)
+      end
+    catch ex
+      ex isa Fjage.FjageError || ex isa Base.IOError || rethrow()
+    end
+    sleep(0.2)
+  end
+  error("fjåge master container did not start within $timeout s")
+end
+
 println("Starting fjåge...")
 cp = replace(read(`find lib -name '*.jar'`, String), "\n" => ":")
 master = open(`java -cp $cp org.arl.fjage.shell.GroovyBoot etc/initrc.groovy`)
 try
-  sleep(2)
+  waitformaster()
 
 
   println("Starting tests...")
