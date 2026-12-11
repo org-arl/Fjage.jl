@@ -750,6 +750,7 @@ function logerror(src=nothing)
   @error String(take!(io))
 end
 
+reconnect(::Nothing, ex) = false
 reconnect(c::StandaloneContainer, ex) = false
 function reconnect(c::SlaveContainer, ex)
   c.reconnect[] || return false

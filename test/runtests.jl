@@ -567,6 +567,30 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
     stop(fsm)
   end
 
+  @testset "kill" begin
+    # test that an error in a finally block is logged when the agent is killed during a delay
+    doomed = MyAgent()
+    add(c, doomed)
+    started = Channel{Nothing}(1)
+    b = CoroutineBehavior() do a, b
+      try
+        put!(started, nothing)
+        delay(b, 10000)
+      finally
+        error("cleanup failed")
+      end
+    end
+    @test_logs (:error, r"cleanup failed") match_mode=:any begin
+      add(doomed, b)
+      timedwait(() -> isready(started), 5.0)
+      kill(c, doomed)
+      timedwait(() -> b.agent === nothing, 5.0)
+    end
+    @test done(b)
+    @test b.agent === nothing
+    @test b.task === nothing
+  end
+
 end
 
 Base.@kwdef mutable struct RegisteredNtf <: Message
