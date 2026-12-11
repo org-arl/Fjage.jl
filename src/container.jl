@@ -1,7 +1,7 @@
 export Platform, RealTimePlatform, add, currenttimemillis, delay, containers, isrunning, start, shutdown
 export Container, StandaloneContainer, SlaveContainer, canlocateagent, containsagent, agent, agents
 export register, deregister, services, add, agentforservice, agentsforservice, canlocateagent, ps
-export name!, state, isidle, autoclone, autoclone!, addlistener, removelistener, buildversion
+export name!, state, autoclone, autoclone!, addlistener, removelistener, buildversion
 export queuesize!, platformsend, loglevel!, store
 export Agent, @agent, name, platform, send, subscribe, unsubscribe, die, stop, receive, request
 export Behavior, done, priority, block, restart, stop, isblocked, OneShotBehavior, CyclicBehavior
@@ -84,13 +84,6 @@ containers(p::RealTimePlatform) = p.containers
 Check if platform is running.
 """
 isrunning(p::RealTimePlatform) = p.running[]
-
-"""
-    isidle(platform::Platform)
-
-Check if platform is idle. Unimplemented. Currently always returns true.
-"""
-isidle(::RealTimePlatform) = true      # FIXME
 
 """
     buildversion(platform::Platform)
@@ -257,13 +250,6 @@ isrunning(c::Container) = c.running[]
 Get a human-readable state of the container.
 """
 state(c::Container) = isrunning(c) ? "Running" : "Not running"
-
-"""
-    isidle(container::Container)
-
-Check if container is idle. Unimplemented. Currently always returns true.
-"""
-isidle(::Container) = true     # FIXME
 
 """
     autoclone(container::Container)
@@ -1053,14 +1039,6 @@ delay(a::Agent, millis) = delay(platform(a), millis)
 
 # FIXME: support agent-specific log levels
 loglevel!(::Agent, level) = loglevel!(level)
-
-# FIXME: improve agent state tracking
-function state(a::Agent)
-  # states in fjåge: IDLE/INIT/NONE/RUNNING/FINISHED/FINISHING
-  c = container(a)
-  c !== nothing && isrunning(c) && return :idle
-  :none
-end
 
 """
     subscribe(a::Agent, topic::AgentID)
