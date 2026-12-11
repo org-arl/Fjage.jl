@@ -580,7 +580,7 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
         error("cleanup failed")
       end
     end
-    @test_logs (:error, r"cleanup failed") match_mode=:any begin
+    @test_logs (:error, r"cleanup failed") begin
       add(doomed, b)
       timedwait(() -> isready(started), 5.0)
       kill(c, doomed)
