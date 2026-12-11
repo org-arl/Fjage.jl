@@ -445,6 +445,7 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
     timedwait(() -> isready(result), 5.0)
     @test isready(result)
     @test fsm.events == 1
+    timedwait(() -> done(b), 5.0)
     @test done(b)
     stop(fsm)
   end
@@ -471,8 +472,9 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
     @test !flag
     @test done(b)
     @test !(b in a._behaviors)
-    @test trylock(a._lock)
-    unlock(a._lock)
+    locked = trylock(a._lock)
+    @test locked
+    locked && unlock(a._lock)
   end
 
   @testset "wrong task" begin
@@ -535,8 +537,9 @@ Fjage.onevent(a::Agent, b::CoroutineTestFSM, state, event::CoroutineBehavior) = 
     @test all(ex -> ex isa FjageInterruptException, caught)
     @test done(b)
     @test !(b in a._behaviors)
-    @test trylock(a._lock)
-    unlock(a._lock)
+    locked = trylock(a._lock)
+    @test locked
+    locked && unlock(a._lock)
   end
 
   @testset "event handler" begin
