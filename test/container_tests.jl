@@ -456,22 +456,18 @@ end
   client = CTAgent()
   add(c, "params", a)
   add(c, "client", client)
-  # requests without a param are honored
   rsp = ctparam(client; requests=[Dict{String,Any}("param" => "speed", "value" => 340.0), Dict{String,Any}("param" => "count")])
   @test rsp.param == "speed"
   @test rsp.value === 340.0
   @test rsp.values == Dict("count" => 0)
   @test a.speed === 340.0
-  # no param and no requests lists all parameters
   rsp = ctparam(client)
   @test rsp.param == "title"
   @test rsp.values["speed"] === 340.0
   @test rsp.values["count"] === 0
-  # an integer is converted to the type of a Float64 field
   rsp = ctparam(client; param="speed", value=330)
   @test rsp.value === 330.0
   @test a.speed === 330.0
-  # a value that cannot be converted leaves the field unchanged
   rsp = ctparam(client; param="count", value="many")
   @test rsp.value === 0
   shutdown(c)
@@ -486,11 +482,9 @@ end
     client = CTAgent()
     add(c, "params", a)
     add(c, "client", client)
-    # a setter that succeeds logs nothing
     rsp = ctparam(client; param="level", value=3)
     @test rsp.value === 3
     @test isempty(logger.logs)
-    # an exception in a setter is logged, and the parameter is unchanged
     rsp = ctparam(client; param="level", value=-1)
     @test rsp.value === 3
     @test a.level === 3
@@ -498,7 +492,6 @@ end
     @test logger.logs[1].level == Base.CoreLogging.Warn
     @test occursin("negative level", logger.logs[1].message)
     empty!(logger.logs)
-    # an exception in a getter is logged
     rsp = ctparam(client; param="broken")
     @test rsp !== nothing
     @test length(logger.logs) == 1
