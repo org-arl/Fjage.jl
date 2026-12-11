@@ -701,6 +701,8 @@ _islocal(c::Container, t::AgentID) = any(keys(c.agents)) do k
   t == a || t == topic(a)
 end
 
+_subscribed(c::SlaveContainer, name) = name ∈ _subscriptions(c)
+
 function _subscriptions(c::SlaveContainer)
   ks = filter(k -> !_islocal(c, k), keys(c.topics))
   collect(string.(ks))
@@ -1251,19 +1253,25 @@ for at most `timeout` milliseconds, and a negative timeout blocks until a respon
 arrives. If no timeout is specified, the default timeout of the agent's container is
 used. Returns the response message or `nothing` if no response received.
 
-If a message class `T` is specified, the result is known to be a `Union{T,Nothing}`.
-`T` may be a union of message classes. A response that is not of class `T` is
-discarded, and `nothing` is returned. To tell such a response from a timeout, include
-its class in `T`, for example `Union{MyRsp,BareMessage}`.
+If a message class `T` is specified, the call waits for a response of class `T`, and
+the result is known to be a `Union{T,Nothing}`. `T` may be a union of message classes.
+Responses of other classes are not taken by the request, and go to the other
+behaviors of the agent.
 """
-function request(a::Agent, msg::Message, timeout::Int=_timeout(a))
+request(a::Agent, msg::Message, timeout::Int=_timeout(a)) = _request(a, msg, Reply{Message}(msg.messageID), timeout)
+
+function request(a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a)) where T
+  _request(a, msg, Reply{T}(msg.messageID), timeout)::Union{T,Nothing}
+end
+
+function _request(a::Agent, msg, filt, timeout)
   (container(a) === nothing || !isrunning(container(a))) && return nothing
   if timeout == 0
     send(a, msg)
-    return receive(a, msg, 0)
+    return receive(a, filt, 0)
   end
   ch = Channel{Union{Message,Nothing}}(1)
-  _listen(a, ch, msg, -100)
+  _listen(a, ch, filt, REQUEST_PRIORITY)
   send(a, msg)
   if timeout > 0
     @async begin
@@ -1278,10 +1286,6 @@ function request(a::Agent, msg::Message, timeout::Int=_timeout(a))
   msg = take!(ch)
   _stop_listening(a, ch)
   msg
-end
-
-function request(a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a)) where T
-  _expect(request(a, msg, timeout), T)
 end
 
 """
@@ -1328,6 +1332,7 @@ function _stop_listening(a::Agent, ch::Channel)
     m = take!(ch)
     m isa Message && _deliver(a, m)
   end
+  lock(() -> notify(a._processmsg, true), a._processmsg)
 end
 
 function _listener_notify(a::Agent)

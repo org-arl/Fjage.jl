@@ -120,7 +120,7 @@ This function may only be called from within the behavior's action. It throws an
 function delay(b::CoroutineBehavior, millis)
     current_task() === b.task || throw(ArgumentError("delay() called outside the action of the CoroutineBehavior"))
     _handling_event() && throw(ArgumentError("delay() called from an event handler of a FSMBehavior"))
-    done(b) && _interrupt(b)
+    done(b) && _interrupt(b, "delay()")
     a = b.agent
     block(b, millis)
     unlock(a._lock)
@@ -129,14 +129,14 @@ function delay(b::CoroutineBehavior, millis)
     finally
         lock(a._lock)
     end
-    done(b) && _interrupt(b)
+    done(b) && _interrupt(b, "delay()")
     nothing
 end
 
-function _interrupt(b::CoroutineBehavior)
+function _interrupt(b, caller)
     b.interrupts += 1
     if b.interrupts == 2
-        @error "[$(b.agent)] delay() called after stop(); rethrow FjageInterruptException, and do not delay during cleanup"
+        @error "[$(b.agent)] $(caller) called after stop(); rethrow FjageInterruptException, and do not wait during cleanup"
     end
     throw(FjageInterruptException())
 end

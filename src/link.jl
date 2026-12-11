@@ -241,7 +241,7 @@ function _process(gw, s)
       _respond(gw, json, JsonObject("answer" => json["agentID"] ∈ _agents(gw)))
     elseif action == "send"
       rcpt = json["message"]["data"]["recipient"]
-      if rcpt ∈ _agents(gw) || rcpt ∈ _subscriptions(gw)
+      if rcpt ∈ _agents(gw) || _subscribed(gw, rcpt)
         try
           _deliver(gw, _inflate(json["message"]), json["relay"])
         catch ex
