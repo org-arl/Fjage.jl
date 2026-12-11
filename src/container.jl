@@ -2051,72 +2051,48 @@ function _isunlisted(a::Agent, p, ndx)
   false
 end
 
-function _get(a::Agent, p)
-  x = missing
-  isro = missing
-  try
-    x = Fjage.get(a, Val(p))
-  catch end
-  try
-    x === missing && (x = Fjage.get(a, p))
-  catch end
-  try
-    if x === missing
-      x = getfield(a, p)
-      isro = false
+# call f for parameter p, in its Val form or else its Symbol form. Returns missing
+# if neither form has a method, or if the method throws (the exception is logged).
+function _paramcall(f, a::Agent, p, args...)
+  for q ∈ (Val(p), p)
+    applicable(f, a, q, args...) || continue
+    try
+      return f(a, q, args...)
+    catch ex
+      reconnect(container(a), ex) || logerror(a; level=Logging.Warn)
+      return missing
     end
-  catch end
-  try
-    isro === missing && (isro = isreadonly(a, Val(p)))
-  catch end
-  try
-    isro === missing && (isro = isreadonly(a, p))
-  catch end
-  isro === missing && (isro = isempty(methods(set, [typeof(a), Val{p}, Any])))
-  x, isro
+  end
+  missing
 end
 
-function _get(a::Agent, p, ndx::Int)
-  x = missing
-  isro = missing
-  try
-    x = Fjage.get(a, Val(p), ndx)
-  catch end
-  try
-    x === missing && (x = Fjage.get(a, p, ndx))
-  catch end
-  try
-    isro = isreadonly(a, Val(p), ndx)
-  catch end
-  try
-    isro === missing && (isro = isreadonly(a, p, ndx))
-  catch end
-  isro === missing && (isro = isempty(methods(set, [typeof(a), Val{p}, Int, Any])))
-  x, isro
+_hasparamcall(f, a::Agent, p, args...) = applicable(f, a, Val(p), args...) || applicable(f, a, p, args...)
+
+function _isreadonly(a::Agent, p, ndx...)
+  isro = _paramcall(isreadonly, a, p, ndx...)
+  isro === missing || return isro
+  isempty(methods(set, [typeof(a), Val{p}, typeof.(ndx)..., Any]))
 end
+
+function _get(a::Agent, p)
+  _hasparamcall(get, a, p) && return _paramcall(get, a, p), _isreadonly(a, p)
+  hasfield(typeof(a), p) && return getfield(a, p), false
+  missing, _isreadonly(a, p)
+end
+
+_get(a::Agent, p, ndx::Int) = _paramcall(get, a, p, ndx), _isreadonly(a, p, ndx)
 
 function _set(a::Agent, p, v)
+  _hasparamcall(set, a, p, v) && return _paramcall(set, a, p, v)
+  hasfield(typeof(a), p) || return missing
   try
-    return set(a, Val(p), v)
-  catch end
-  try
-    return set(a, p, v)
-  catch end
-  try
-    return setfield!(a, p, convert(fieldtype(typeof(a), p), v))
-  catch end
-  missing
+    setfield!(a, p, convert(fieldtype(typeof(a), p), v))
+  catch
+    missing
+  end
 end
 
-function _set(a::Agent, p, ndx::Int, v)
-  try
-    return set(a, Val(p), ndx, v)
-  catch end
-  try
-    return set(a, p, ndx, v)
-  catch end
-  missing
-end
+_set(a::Agent, p, ndx::Int, v) = _paramcall(set, a, p, ndx, v)
 
 function _paramreq_action(a::Agent, b::MessageBehavior, msg::ParameterReq)
   # resolve requests
