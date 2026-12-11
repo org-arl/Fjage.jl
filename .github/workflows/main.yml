@@ -15,5 +15,10 @@ jobs:
         java-version: 1.8
     - uses: actions/checkout@v1.0.0
     - uses: julia-actions/setup-julia@v1
+    - name: Cache fjåge jars
+      uses: actions/cache@v4
+      with:
+        path: test/lib
+        key: fjage-jars-${{ hashFiles('pom.xml') }}
     - name: Test
       run: make test

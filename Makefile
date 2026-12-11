@@ -3,7 +3,8 @@
 all: test
 
 test:
-	[ -d test/lib ] || (mkdir -p test/lib test/logs; mvn dependency:copy-dependencies -DoutputDirectory=test/lib)
+	mkdir -p test/logs
+	[ -d test/lib ] || (mkdir -p test/lib; mvn dependency:copy-dependencies -DoutputDirectory=test/lib)
 	JULIA_NUM_THREADS=4 julia test/test.jl
 
 clean:
