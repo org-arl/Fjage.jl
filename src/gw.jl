@@ -1,5 +1,15 @@
 export Gateway, agent, topic, agentforservice, agentsforservice
-export subscribe, unsubscribe, send, receive, request
+export subscribe, unsubscribe, send, receive, request, Conversation
+
+mutable struct Listener
+  const filt::Any
+  const priority::Int
+  const once::Bool
+  const msgs::Vector{Message}
+  const arrival::Threads.Condition
+  failed::Bool
+  error::Any
+end
 
 """
     gw = Gateway([name,] host, port; reconnect=true, timeout, directory_timeout)
@@ -21,9 +31,11 @@ struct Gateway
   agentID::AgentID
   link::Link
   subscriptions::Set{String}
+  subscriptions_lock::ReentrantLock
   msgqueue::Vector{Message}
-  tasks_waiting_for_msg::Vector{Tuple{Task,Int}}
-  msgqueue_lock::ReentrantLock # Protects both msgqueue and tasks_waiting_for_msg
+  listeners::Vector{Listener}
+  msgs_lock::ReentrantLock # Protects msgqueue, listeners and closed
+  closed::Base.RefValue{Union{Nothing,FjageError}}
   timeout::Base.RefValue{Int}
   directory_timeout::Base.RefValue{Int}
   function Gateway(name::AbstractString, host, port::Int; reconnect=true, timeout=Fjage.timeout[],
@@ -32,8 +44,8 @@ struct Gateway
     startswith(name, "gateway-") || (name = "gateway-" * name)
     link = Link(host, port, reconnect)
     _open(link)
-    gw = new(AgentID(name, false), link, Set{String}(), Message[], Tuple{Task,Int}[], ReentrantLock(),
-      Ref{Int}(timeout), Ref{Int}(directory_timeout))
+    gw = new(AgentID(name, false), link, Set{String}(), ReentrantLock(), Message[], Listener[], ReentrantLock(),
+      Ref{Union{Nothing,FjageError}}(nothing), Ref{Int}(timeout), Ref{Int}(directory_timeout))
     @async _run(gw)
     gw
   end
@@ -68,7 +80,8 @@ _timeout(gw::Gateway) = gw.timeout[]
 
 _agents(gw::Gateway) = [gw.agentID.name]
 _agents_types(gw::Gateway) = [(gw.agentID.name, "Gateway")]
-_subscriptions(gw::Gateway) = gw.subscriptions
+_subscriptions(gw::Gateway) = @lock gw.subscriptions_lock collect(gw.subscriptions)
+_subscribed(gw::Gateway, name) = @lock gw.subscriptions_lock name ∈ gw.subscriptions
 _services(gw::Gateway) = String[]
 _agentsforservice(gw::Gateway, svc) = String[]
 _onclose(gw::Gateway) = _close(gw, ConnectionLostError("connection to master container lost"))
@@ -76,26 +89,68 @@ _shutdown(gw::Gateway) = close(gw)
 _alive(gw::Gateway) = nothing
 _isclosed(gw::Gateway) = gw.link.state === :closed
 
-function _deliver(gw::Gateway, msg::Message, relay::Bool)
-  lock(gw.msgqueue_lock) do
-    waiting = gw.tasks_waiting_for_msg
-    idx = 1
-    while idx ≤ length(waiting)
-      # Check if message matches the filter. This has to happen on the receiver
-      # task because this task may run in a different world age. The receiver
-      # replies true if it took the message, false if it did not, and nothing
-      # if its filter threw and it has stopped waiting.
-      schedule(waiting[idx][1], (current_task(), msg))
-      taken = wait()
-      if taken === false
-        idx += 1
-      else
-        deleteat!(waiting, idx)
-        taken === true && return
-      end
+_deliver(gw::Gateway, msg::Message, relay::Bool) = @lock gw.msgs_lock _dispatch(gw, msg)
+
+function _dispatch(gw::Gateway, msg::Message)
+  for l ∈ gw.listeners
+    if _accepts(gw, l, msg)
+      push!(l.msgs, msg)
+      deleteat!(l.msgs, 1:(length(l.msgs) - MAX_QUEUE_LEN))
+      notify(l.arrival)
+      return
     end
-    push!(gw.msgqueue, msg)
-    deleteat!(gw.msgqueue, 1:(length(gw.msgqueue) - MAX_QUEUE_LEN))
+  end
+  push!(gw.msgqueue, msg)
+  deleteat!(gw.msgqueue, 1:(length(gw.msgqueue) - MAX_QUEUE_LEN))
+  nothing
+end
+
+function _accepts(gw::Gateway, l::Listener, msg::Message)
+  l.failed && return false
+  l.once && !isempty(l.msgs) && return false
+  try
+    _matches(l.filt, msg)
+  catch ex
+    l.failed = true
+    l.error = ex
+    notify(l.arrival)
+    false
+  end
+end
+
+function _listen(gw::Gateway, filt, priority, once)
+  l = Listener(filt, priority, once, Message[], Threads.Condition(gw.msgs_lock), false, nothing)
+  idx = findfirst(other -> other.priority > priority, gw.listeners)
+  idx === nothing ? push!(gw.listeners, l) : insert!(gw.listeners, idx, l)
+  l
+end
+
+function _unlisten(gw::Gateway, l::Listener)
+  idx = findfirst(other -> other === l, gw.listeners)
+  idx === nothing || deleteat!(gw.listeners, idx)
+  foreach(msg -> _dispatch(gw, msg), l.msgs)
+  empty!(l.msgs)
+  nothing
+end
+
+function _await(gw::Gateway, l::Listener, filt, deadline)
+  timer = nothing
+  try
+    while true
+      idx = findfirst(msg -> _matches(filt, msg), l.msgs)
+      idx === nothing || return popat!(l.msgs, idx)
+      l.failed && throw(l.error)
+      err = gw.closed[]
+      err === nothing || throw(err)
+      remaining = deadline - _monotonic()
+      remaining > 0 || return nothing
+      if isfinite(remaining) && (timer === nothing || !isopen(timer))
+        timer = Timer(_ -> @lock(l.arrival, notify(l.arrival)), remaining)
+      end
+      wait(l.arrival)
+    end
+  finally
+    timer === nothing || close(timer)
   end
 end
 
@@ -107,11 +162,9 @@ end
 
 function _close(gw::Gateway, err)
   _shut(gw.link, err) || return
-  lock(gw.msgqueue_lock) do
-    for (task, _) ∈ gw.tasks_waiting_for_msg
-      schedule(task, err)
-    end
-    empty!(gw.tasks_waiting_for_msg)
+  @lock gw.msgs_lock begin
+    gw.closed[] = err
+    foreach(l -> notify(l.arrival), gw.listeners)
   end
   nothing
 end
@@ -186,7 +239,7 @@ gateway is closed.
 """
 function subscribe(gw::Gateway, aid::AgentID)
   _isclosed(gw) && return false
-  push!(gw.subscriptions, string(topic(gw, aid)))
+  @lock gw.subscriptions_lock push!(gw.subscriptions, string(topic(gw, aid)))
   _update_watch(gw)
 end
 
@@ -199,9 +252,10 @@ gateway is closed, or was not subscribed to the topic.
 function unsubscribe(gw::Gateway, aid::AgentID)
   _isclosed(gw) && return false
   k = string(topic(gw, aid))
-  k ∈ gw.subscriptions || return false
-  delete!(gw.subscriptions, k)
-  _update_watch(gw)
+  subscribed = @lock gw.subscriptions_lock begin
+    k ∈ gw.subscriptions && (delete!(gw.subscriptions, k); true)
+  end
+  subscribed && _update_watch(gw)
 end
 
 """
@@ -384,59 +438,22 @@ A message for which it returns `true` is retrieved.
 If the filter is a message type `T`, which may be a union of message types, the
 result is known to be a `Union{T,Nothing}`.
 """
-receive(gw::Gateway, timeout::Int=0) = receive(gw, msg->true, timeout)
+receive(gw::Gateway, timeout::Int=0) = _receive(gw, nothing, timeout)
 receive(gw::Gateway, filt, timeout=0) = _receive(gw, filt, timeout)
 receive(gw::Gateway, ::Type{T}, timeout=0) where T = _receive(gw, T, timeout)::Union{T,Nothing}
 
-const receive_counter = Threads.Atomic{Int}(0)
-
 function _receive(gw::Gateway, filt, timeout)
-  receive_id = (receive_counter[] += 1)
-  maybe_msg = lock(gw.msgqueue_lock) do
+  @lock gw.msgs_lock begin
     _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
-    for (idx, msg) ∈ pairs(gw.msgqueue)
-      if _matches(filt, msg)
-        return Some(popat!(gw.msgqueue, idx))
-      end
+    idx = findfirst(msg -> _matches(filt, msg), gw.msgqueue)
+    idx === nothing || return popat!(gw.msgqueue, idx)
+    timeout == 0 && return nothing
+    l = _listen(gw, filt, 0, true)
+    try
+      _await(gw, l, nothing, _deadline(timeout))
+    finally
+      _unlisten(gw, l)
     end
-    if timeout == 0
-      return Some(nothing)
-    end
-    if timeout > 0
-      @async begin
-        sleep(timeout/1e3)
-        lock(gw.msgqueue_lock) do
-          for (idx, (_, id)) ∈ pairs(gw.tasks_waiting_for_msg)
-            # We must identify the receive to remove from the waiting list
-            # based on the receive ID and not the task because the task which
-            # started this one may have had its previous receive satisfied and
-            # is waiting for a new receive.
-            if id == receive_id
-              deleteat!(gw.tasks_waiting_for_msg, idx)
-              schedule($(current_task()), nothing)
-              break
-            end
-          end
-        end
-      end
-    end
-    push!(gw.tasks_waiting_for_msg, (current_task(), receive_id))
-    return nothing
-  end
-  isnothing(maybe_msg) || return something(maybe_msg)
-  while true
-    woken = wait()
-    isnothing(woken) && return nothing
-    woken isa FjageError && throw(woken)
-    delivery_task, msg = woken
-    matched = try
-      _matches(filt, msg)
-    catch
-      schedule(delivery_task, nothing)
-      rethrow()
-    end
-    schedule(delivery_task, matched)
-    matched && return msg
   end
 end
 
@@ -450,17 +467,172 @@ is specified in milliseconds, and defaults to the gateway's default timeout (1 s
 unless configured). Returns `nothing` if no response arrives within the timeout. Throws
 `GatewayClosedError` if the gateway is closed, or closes while waiting.
 
-If a message type `T` is specified, the result is known to be a `Union{T,Nothing}`.
-`T` may be a union of message types. A response that is not of type `T` is discarded,
-and `nothing` is returned. To tell such a response from a timeout, include its type
-in `T`, for example `Union{MyRsp,BareMessage}`.
+If a message type `T` is specified, the call waits for a response of type `T`, and
+the result is known to be a `Union{T,Nothing}`. `T` may be a union of message types.
+Responses of other types are not taken by the request, and stay in the queue for a
+later `receive()`.
 """
-function request(gw::Gateway, msg, timeout=gw.timeout[])
-  send(gw, msg) || throw(GatewayClosedError("gateway is closed"))
-  receive(gw, msg, timeout)
+request(gw::Gateway, msg, timeout=gw.timeout[]) = _request(gw, msg, Reply{Message}(msg.messageID), timeout)
+
+function request(gw::Gateway, msg, ::Type{T}, timeout=gw.timeout[]) where T
+  _request(gw, msg, Reply{T}(msg.messageID), timeout)::Union{T,Nothing}
 end
 
-request(gw::Gateway, msg, ::Type{T}, timeout=gw.timeout[]) where T = _expect(request(gw, msg, timeout), T)
+function _request(gw::Gateway, msg, filt, timeout)
+  l = _send_listening(gw, msg, filt, true)
+  try
+    @lock gw.msgs_lock _await(gw, l, nothing, _deadline(timeout))
+  finally
+    @lock gw.msgs_lock _unlisten(gw, l)
+  end
+end
+
+function _send_listening(gw::Gateway, msg, filt, once)
+  l = @lock gw.msgs_lock begin
+    _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
+    _listen(gw, filt, REQUEST_PRIORITY, once)
+  end
+  try
+    send(gw, msg) || throw(GatewayClosedError("gateway is closed"))
+  catch
+    @lock gw.msgs_lock _unlisten(gw, l)
+    rethrow()
+  end
+  l
+end
+
+"""
+    task = request(gw, msg[, timeout]; ontimeout=:warn) do rsp ... end
+    task = request(gw, msg, T[, timeout]; ontimeout=:warn) do rsp ... end
+
+Send a request via the gateway, and return at once. The block is called later with
+the response, in a background task that is returned. `fetch(task)` gives the value of
+the block. An error thrown by the block fails the task, and is not logged, so wrap
+the call in `errormonitor()` if nothing waits for the task.
+
+The arguments are the same as for the blocking `request()`. The timeout counts from
+the time of sending. If a message type `T` is specified, the block is called only
+with a response of type `T`, and responses of other types stay in the queue.
+
+`ontimeout` decides what happens if no response arrives within the timeout:
+- `:warn` logs a warning, and the value of the task is `nothing`.
+- `:ignore` does nothing, and the value of the task is `nothing`.
+- `:call` calls the block with `nothing`.
+- A function `f` is called as `f()`, and its value is the value of the task.
+
+If the gateway is closed while waiting, the task fails with a `GatewayClosedError`.
+A request cannot be canceled.
+
+# Examples:
+```julia
+tasks = map(reqs) do req
+  request(aid, req) do rsp
+    rsp.performative
+  end
+end
+performatives = fetch.(tasks)
+
+errormonitor(request(aid, req, 1000; ontimeout = :call) do rsp
+  rsp === nothing && return @warn "no reply"
+  @info "got \$(rsp.performative)"
+end)
+```
+"""
+function request(f::Function, gw::Gateway, msg::Message, timeout=gw.timeout[]; ontimeout=:warn)
+  _request(f, gw, msg, Reply{Message}(msg.messageID), timeout, ontimeout)
+end
+
+function request(f::Function, gw::Gateway, msg::Message, ::Type{T}, timeout=gw.timeout[]; ontimeout=:warn) where T
+  _request(f, gw, msg, Reply{T}(msg.messageID), timeout, ontimeout)
+end
+
+function _request(f, gw::Gateway, msg, filt, timeout, ontimeout)
+  _check_ontimeout(ontimeout)
+  l = _send_listening(gw, msg, filt, true)
+  deadline = _deadline(timeout)
+  @async begin
+    rsp = try
+      @lock gw.msgs_lock _await(gw, l, nothing, deadline)
+    finally
+      @lock gw.msgs_lock _unlisten(gw, l)
+    end
+    rsp === nothing ? _timedout(f, ontimeout, gw, msg) : f(rsp)
+  end
+end
+
+"""
+    Conversation
+
+The messages received in reply to a request sent with `send(gw, msg) do c ... end`.
+It is passed to the block, which reads the replies using `receive(c, ...)`.
+"""
+struct Conversation
+  gw::Gateway
+  listener::Listener
+end
+
+Base.show(io::IO, c::Conversation) = print(io, "Conversation/", c.gw)
+
+"""
+    task = send(gw, msg) do c ... end
+
+Send a request via the gateway, and return at once. The block runs in a background
+task that is returned, and reads the replies to the request one at a time using
+`receive(c, ...)`, where `c` is the `Conversation` passed to the block. This suits
+a request that gets several replies.
+
+Every reply to the request that arrives before the block ends belongs to the block.
+Replies that the block did not read are put back in the queue of the gateway when
+the block ends.
+
+At most $(MAX_QUEUE_LEN) unread replies are kept. If more arrive before the block
+reads them, the oldest are dropped.
+
+`fetch(task)` gives the value of the block. An error thrown by the block fails the
+task, and is not logged, so wrap the call in `errormonitor()` if nothing waits for
+the task. If the gateway is closed while the block waits for a reply, `receive(c, ...)`
+throws a `GatewayClosedError`.
+
+# Examples:
+```julia
+errormonitor(send(aid, req) do c
+  rsp = receive(c, BareMessage, 1000)
+  rsp === nothing && return @warn "no reply"
+  rsp.performative == Performative.AGREE || return @warn "refused"
+  ntf = receive(c, MyNtf, 10000)
+  ntf === nothing && return @warn "gave up waiting"
+  @info "done"
+end)
+```
+"""
+function send(f::Function, gw::Gateway, msg::Message)
+  l = _send_listening(gw, msg, Reply{Message}(msg.messageID), false)
+  @async try
+    f(Conversation(gw, l))
+  finally
+    @lock gw.msgs_lock _unlisten(gw, l)
+  end
+end
+
+"""
+    msg = receive(c::Conversation[, filter][, timeout])
+
+Receive a reply to the request of a conversation. The oldest unread reply that
+matches the filter is returned. Replies that do not match are skipped, and stay
+available for a later `receive(c, ...)`.
+
+The filter may be a message type, which may be a union of message types, or a
+function that takes a message and returns `true` or `false`. The timeout is
+specified in milliseconds. If no timeout is specified, the call does not wait. If a
+negative timeout is specified, the call waits until a matching reply arrives.
+Returns `nothing` if no matching reply arrives within the timeout. Throws
+`GatewayClosedError` if the gateway is closed, or closes while waiting.
+"""
+receive(c::Conversation, timeout::Int=0) = _receive(c, nothing, timeout)
+receive(c::Conversation, filt, timeout=0) = _receive(c, filt, timeout)
+receive(c::Conversation, ::Type{T}, timeout=0) where T = _receive(c, T, timeout)::Union{T,Nothing}
+
+_receive(c::Conversation, filt, timeout) = @lock c.gw.msgs_lock _await(c.gw, c.listener, filt, _deadline(timeout))
 
 """
     flush(gw)
@@ -468,8 +640,6 @@ request(gw::Gateway, msg, ::Type{T}, timeout=gw.timeout[]) where T = _expect(req
 Flush the incoming message queue.
 """
 function Base.flush(gw::Gateway)
-  lock(gw.msgqueue_lock) do
-    empty!(gw.msgqueue)
-  end
+  @lock gw.msgs_lock empty!(gw.msgqueue)
   nothing
 end

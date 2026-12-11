@@ -48,6 +48,7 @@ include("gw.jl")
 include("container.jl")
 include("fsm.jl")
 include("coroutine_behavior.jl")
+include("conversation.jl")
 
 function __init__()
   _idrng[] = Xoshiro(rand(RandomDevice(), UInt64, 4)...)

@@ -73,6 +73,78 @@ julia> Fjage.default_directory_timeout(gw, 15000)
 `Fjage.default_timeout(millis)` and `Fjage.default_directory_timeout(millis)` set the
 values used by gateways and containers created afterwards.
 
+## Non-blocking requests
+
+`request()` blocks the calling task until the reply arrives or the timeout expires. A
+request with a `do` block does not block. It sends the request and returns a `Task`
+at once. The block is called later, in that task, with the reply:
+
+```julia
+t = request(shell, ShellExecReq(command="ps")) do rsp
+  rsp.performative
+end
+fetch(t)    # waits for the block, and returns its value
+```
+
+This makes it easy to send several requests and collect the replies later:
+
+```julia
+tasks = [request(rsp -> rsp.value, aid, req) for req ∈ reqs]
+values = fetch.(tasks)
+```
+
+Every blocking form of `request()` has this form too, with the same arguments. With a
+message type, the block is called only with a reply of that type, and replies of other
+types stay in the queue for a later `receive()`.
+
+If no reply arrives in time, the block is not called, a warning is logged, and the
+value of the task is `nothing`. The `ontimeout` keyword changes this.
+`ontimeout = :ignore` does nothing, `ontimeout = :call` calls the block with
+`nothing`, and `ontimeout = f` calls the function `f()`.
+
+Some requests get several replies, such as an `AGREE` followed by notifications. A
+`send()` with a `do` block sends the request and returns a `Task` at once. The block
+runs in that task, and reads the replies one at a time with `receive(c, ...)`, where
+`c` is the `Conversation` passed to the block:
+
+```julia
+errormonitor(send(aid, req) do c
+  rsp = receive(c, BareMessage, 1000)
+  rsp === nothing && return @warn "no reply"
+  rsp.performative == Performative.AGREE || return @warn "refused"
+  ntf = receive(c, MyNtf, 10000)
+  ntf === nothing && return @warn "gave up waiting"
+  @info "task complete"
+end)
+```
+
+`receive(c, ...)` works like `receive()` on a gateway. It returns the oldest unread
+reply that matches the type or the filter function given, skips replies that do not
+match, and returns `nothing` only on timeout. Every reply to the request that arrives
+before the block ends belongs to the block. Replies that the block did not read are
+put back in the queue of the gateway when the block ends. A block keeps at most 256
+unread replies. If more arrive before the block reads them, the oldest are dropped.
+
+An error thrown by a block fails its task, and the gateway does not log it. The error
+is seen by `wait(t)` or `fetch(t)`. If nothing waits for the task, wrap the call in
+`errormonitor()`, as above, so that the error is printed. If the gateway is closed
+while a block is waiting, `GatewayClosedError` is thrown inside the task. A block
+cannot be canceled. It ends when its code returns, or at its timeout.
+
+A block may use the gateway, for example to send another request. No lock is held
+while a block runs, so any data that a block shares with the rest of the program is
+the caller's responsibility.
+
+## Tasks and threads
+
+A gateway may be used from several tasks, on one or more threads, at the same time.
+When several calls wait for messages, an incoming message goes to a waiting
+`request()` or block that it is a reply for, before a plain `receive()`. Among the
+others, it goes to the call that has waited the longest and whose filter accepts it.
+
+Filter functions passed to `receive()` are called while the gateway is delivering a
+message, so they should be quick, and should not use the gateway.
+
 ## Connection
 
 A gateway makes a single attempt to connect to the master container when it is

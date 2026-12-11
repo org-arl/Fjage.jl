@@ -8,25 +8,18 @@ print("\r\033[K")
 #########################################
 # Utilities
 
-function dead_gateway()
-    # Dirty hack to create a Gateway object without starting a master container
-    server = listen(2001)
+function idle_gateway()
+    # A Gateway connected to a stand-in master container that never sends anything
+    server = listen(IPv4(127, 0, 0, 1), 0)
+    port = Int(getsockname(server)[2])
     @async begin
-        try
-            socket = accept($server)
-            try
-                println(socket, "{\"action\":\"shutdown\"}")
-                for _ in 1:4
-                    readline(socket)
-                end
-            finally
-                close(socket)
-            end
-        finally
-            close($server)
+        socket = accept(server)
+        close(server)
+        while !eof(socket)
+            readline(socket)
         end
     end
-    return Gateway("127.0.0.1", 2001, reconnect=false)
+    return Gateway("127.0.0.1", port, reconnect=false)
 end
 
 
@@ -55,7 +48,7 @@ timer = Timer(test_duration)
 end_time = now() + test_duration
 
 @sync begin
-    gw = dead_gateway()
+    gw = idle_gateway()
 
     # Time monitor
     @async begin
@@ -68,7 +61,7 @@ end_time = now() + test_duration
 
     # Receivers
     for receiver in 1:n_receivers
-        @async begin
+        @async try
             while isopen(timer)
                 if rand() < 0.8
                     n = rand(1:2*Fjage.MAX_QUEUE_LEN)
@@ -83,6 +76,8 @@ end_time = now() + test_duration
                     push!(actual_timeouts[receiver], t)
                 end
             end
+        catch ex
+            ex isa GatewayClosedError || rethrow()
         end
     end
 
@@ -93,12 +88,8 @@ end_time = now() + test_duration
         yield()
     end
 
-    # Close pending receivers
-    lock(gw.msgqueue_lock) do
-        for (task,_) in gw.tasks_waiting_for_msg
-            schedule(task, nothing)
-        end
-    end
+    # Closing the gateway ends the pending receivers
+    close(gw)
 end
 
 print("Plotting the results")

@@ -221,13 +221,13 @@ end
   @test rsp.inReplyTo == req.messageID
   # a filter that throws fails its own receive, and the gateway keeps receiving
   faulty = @async outcome(() -> receive(gw, msg -> error("bad filter"), 5000))
-  @test timedwait(() -> !isempty(gw.tasks_waiting_for_msg), 5.0) === :ok
+  @test timedwait(() -> !isempty(gw.listeners), 5.0) === :ok
   req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
   @test send(gw, req) == true
   @test timedwait(() -> istaskdone(faulty), 5.0) === :ok
   @test istaskdone(faulty) && fetch(faulty) isa ErrorException
   @test receive(gw, req.messageID, 2000) isa Message
-  @test isempty(gw.tasks_waiting_for_msg)
+  @test isempty(gw.listeners)
   req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
   @test send(gw, req) == true
   @test receive(gw, req.messageID, 2000) isa Message
@@ -251,7 +251,9 @@ end
   @test request(gw, GetFileReq(recipient=shell), GetFileRsp, 2000) isa GetFileRsp
   @test request(agent(gw, "shell"), GetFileReq(), GetFileRsp) isa GetFileRsp
   @test request(agent(gw, "shell"), GetFileReq(), GetFileRsp, 2000) isa GetFileRsp
-  @test request(gw, ShellExecReq(recipient=shell), GetFileRsp) === nothing
+  # a reply of another type is not taken by a typed request, and stays in the queue
+  @test request(gw, ShellExecReq(recipient=shell), GetFileRsp, 300) === nothing
+  @test receive(gw) isa BareMessage
   @test receive(gw) === nothing
   rsp = @inferred Union{GetFileRsp,BareMessage,Nothing} request(gw, ShellExecReq(recipient=shell), Union{GetFileRsp,BareMessage})
   @test rsp isa BareMessage

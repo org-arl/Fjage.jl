@@ -448,6 +448,8 @@ end
 
 include("container_tests.jl")
 include("link_tests.jl")
+include("gateway_thread_tests.jl")
+include("request_tests.jl")
 
 @states COROUTINE_TEST_IDLE
 
