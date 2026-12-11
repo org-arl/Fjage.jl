@@ -57,8 +57,9 @@ behaviors of the agent.
 - A function `f` is called as `f()`, while holding the lock of the agent.
 
 The request has priority over the other behaviors of the agent for its response.
-Once the request has ended, `isready(b)` is `true` and `fetch(b)` gives the value of
-the block.
+Once the request has ended, whether by a response, a timeout or `stop(b)`,
+`isready(b)` is `true` and `fetch(b)` gives the value of the block. See `fetch(b)`
+for its value after a timeout.
 
 # Examples:
 ```julia
@@ -100,6 +101,9 @@ Every reply to the request that arrives before the block ends belongs to the blo
 which has priority over the other behaviors of the agent for them. Replies that the
 block did not read are handed back to the agent when the block ends. Once the block
 has ended, `isready(b)` is `true` and `fetch(b)` gives its value.
+
+At most $(MAX_QUEUE_LEN) unread replies are kept. If more arrive before the block
+reads them, the oldest are dropped.
 
 # Examples:
 ```julia
@@ -164,16 +168,27 @@ Get the value of the block of a request made with `request(a, msg) do rsp ... en
 `send(a, msg) do b ... end`. Unlike `fetch()` on a task, this function does not wait.
 It throws an `ArgumentError` if the block has not ended, so check `isready(b)` first.
 
-The value is `nothing` if the request was stopped, or timed out without the block
-being called. If `ontimeout` was `:call` or a function, the value is that of the
-block or of the function. If the block threw an error, this function throws it.
+If the block threw an error, this function throws it. If the request was stopped,
+the value is `nothing`. If a request made with `request()` timed out, the value
+depends on its `ontimeout`:
+- `:warn` or `:ignore`: `nothing`, since the block was not called.
+- `:call`: the value of the block, which was called with `nothing`.
+- A function `f`: the value of `f()`.
+
+With `:warn` or `:ignore`, a timeout cannot be told apart from a block that returned
+`nothing`. To tell them apart, use `:call` or a function, and return a value that
+the block does not return for a response.
 
 # Examples:
 ```julia
-b = request(rsp -> rsp.temperature, device, TemperatureReq())
+b = request(device, TemperatureReq(); ontimeout = () -> missing) do rsp
+  rsp.temperature
+end
 
 add(a, TickerBehavior(1000) do a, t
-  isready(b) && update(a, fetch(b))
+  isready(b) || return
+  temperature = fetch(b)
+  ismissing(temperature) ? warn_no_reading(a) : update(a, temperature)
 end)
 ```
 """
@@ -311,7 +326,7 @@ function _receive(b::ConversationBehavior, filt, timeout)
       lock(a._lock)
       timer === nothing || close(timer)
     end
-    msg === nothing || push!(b.unread, msg)
+    msg === nothing || _keep(b, msg)
   end
 end
 
@@ -320,13 +335,22 @@ function _collect(b::ConversationBehavior)
   lock(a._processmsg) do
     while isready(b.replies)
       msg = take!(b.replies)
-      msg === nothing || push!(b.unread, msg)
+      msg === nothing || _keep(b, msg)
     end
     filter!(a._msgqueue) do msg
       mine = _matches(b.filt, msg) && !_listener_waiting(a, msg, REQUEST_PRIORITY)
-      mine && push!(b.unread, msg)
+      mine && _keep(b, msg)
       !mine
     end
+  end
+  nothing
+end
+
+function _keep(b::ConversationBehavior, msg::Message)
+  push!(b.unread, msg)
+  while length(b.unread) > MAX_QUEUE_LEN
+    popfirst!(b.unread)
+    Threads.atomic_add!(_dropped_msgs, 1)
   end
   nothing
 end
