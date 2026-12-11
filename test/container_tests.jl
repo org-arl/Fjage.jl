@@ -384,3 +384,8 @@ end
   @test waitfor(() -> !(b in a2._behaviors))
   shutdown(c)
 end
+
+@testset "logerror" begin
+  @test_logs (:warn, r"boom") Fjage.logerror(() -> error("boom"); level=Base.CoreLogging.Warn)
+  @test_logs (:error, r"^\[src\] .*boom"s) Fjage.logerror(() -> error("boom"), "src")
+end
