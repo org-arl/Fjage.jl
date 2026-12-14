@@ -1345,16 +1345,11 @@ function _release(a::Agent, ch::Channel, unread::Vector{Message})
   notify(a._processmsg, true)
 end
 
-function _listener_notify(a::Agent)
+function _wake(a::Agent, ch::Channel)
   lock(a._processmsg) do
-    for (filt, ch, p) ∈ a._listeners
-      try
-        isready(ch) || put!(ch, nothing)
-      catch
-        # channel closed by a listener that is deregistering; ignore
-      end
-    end
+    isopen(ch) && !isready(ch) && put!(ch, nothing)
   end
+  nothing
 end
 
 function _listener_waiting(a::Agent, msg::Message, priority::Int)
@@ -1999,6 +1994,7 @@ mutable struct MessageBehavior{T<:Message} <: Behavior
   onstart::Union{Nothing,Function}
   action::Union{Nothing,Function}
   onend::Union{Nothing,Function}
+  channel::Union{Nothing,Channel}
 end
 
 """
@@ -2054,10 +2050,10 @@ end
 ```
 """
 MessageBehavior(action) = MessageBehavior(action, nothing)
-MessageBehavior(action, filt) = MessageBehavior{_messagetype(filt)}(nothing, filt, nothing, nothing, false, (filt===nothing ? 0 : -100), nothing, action, nothing)
+MessageBehavior(action, filt) = MessageBehavior{_messagetype(filt)}(nothing, filt, nothing, nothing, false, (filt===nothing ? 0 : -100), nothing, action, nothing, nothing)
 
 function MessageBehavior(action, ::Type{T}, filt) where {T<:Message}
-  MessageBehavior{T}(nothing, msg -> msg isa T && _matches(filt, msg), nothing, nothing, false, -100, nothing, action, nothing)
+  MessageBehavior{T}(nothing, msg -> msg isa T && _matches(filt, msg), nothing, nothing, false, -100, nothing, action, nothing, nothing)
 end
 
 _messagetype(filt) = Message
@@ -2065,6 +2061,7 @@ _messagetype(::Type{T}) where {T<:Message} = T
 
 function action(b::MessageBehavior{T}) where T
   ch = Channel{Union{T,Nothing}}(1)
+  b.channel = ch
   try
     b.onstart === nothing || _mutex_call(b.onstart, b.agent, b)
     _listen(b.agent, ch, b.filt, b.priority)
@@ -2082,6 +2079,7 @@ function action(b::MessageBehavior{T}) where T
     reconnect(container(b.agent), ex) || logerror(b.agent)
   finally
     _stop_listening(b.agent, ch)
+    b.channel = nothing
   end
   b.done = true
   _remove_behavior!(b.agent, b)
@@ -2090,7 +2088,9 @@ end
 
 function stop(b::MessageBehavior)
   b.done = true
-  _listener_notify(b.agent)
+  a = b.agent
+  ch = b.channel
+  a === nothing || ch === nothing || _wake(a, ch)
   nothing
 end
 

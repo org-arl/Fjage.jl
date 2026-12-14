@@ -137,13 +137,6 @@ function _send_listening(a::Agent, b, msg, filt)
   end
 end
 
-function _wake(a::Agent, replies::ReplyChannel)
-  lock(a._processmsg) do
-    isopen(replies) && !isready(replies) && put!(replies, nothing)
-  end
-  nothing
-end
-
 function _unlisten(a::Agent, replies::ReplyChannel, unread)
   lock(a._processmsg) do
     close(replies)
