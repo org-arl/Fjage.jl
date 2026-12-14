@@ -294,6 +294,13 @@ end
   @test msg.count == 0
   @test msg.gain == 2.0
   @test ltdata("""{"unknown": 1, "gain": 2.0}""").gain == 2.0
+  @test ltdata("""{"bytes": [1, -56, 2, 200, -128]}""").bytes == UInt8[1, 200, 2, 200, 128]
+  @test ltdata("""{"words": [1, -1, 65535]}""").words == UInt16[1, 65535, 65535]
+  @test ltdata("""{"sbytes": [1, -56]}""").sbytes == Int8[1, -56]
+  msg = @test_logs (:warn, r"Error setting field bytes") ltdata("""{"bytes": [1, -129]}""")
+  @test msg.bytes === nothing
+  msg = @test_logs (:warn, r"Error setting field bytes") ltdata("""{"bytes": [1, 256]}""")
+  @test msg.bytes === nothing
   msg = roundtrip(LTDataNtf(floats=[1.0, NaN, Inf], bytes=UInt8[1, 200], words=UInt16[1, 65535],
     signal=[1.0 + 2.0im, 3.0 + 4.0im], kinds=[:p], peer=AgentID("x")))
   @test isequal(msg.floats, [1.0, NaN, Inf])
@@ -431,7 +438,7 @@ end
 end
 
 @testset "AgentID typed parameters" begin
-  values = Dict("x" => 1, "adjusted" => 11999.5, "mode" => "fast", "taps" => [1, 2.5])
+  values = Dict("x" => 1, "adjusted" => 11999.5, "mode" => "fast", "taps" => [1, 2.5], "raw" => [1, -56])
   server, port = fakemaster() do sock, json, n
     issend(json) || return
     req = json["message"]["data"]
@@ -448,6 +455,7 @@ end
   @test get(a, "mode", Symbol) === :fast
   @test get(a, "mode", String) == "fast"
   @test get(a, "taps", Vector{Float64}) == [1.0, 2.5]
+  @test get(a, "raw", Vector{UInt8}) == UInt8[1, 200]
   @test get(a, "adjusted", Float64) === 11999.5
   @test (@inferred Union{Int,Nothing} get(a, "empty", Union{Int,Nothing})) === nothing
   @test get(a, "x", Union{Int,Nothing}) === 1

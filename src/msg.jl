@@ -231,7 +231,10 @@ _convert(::Type{Vector{T}}, v::AbstractVector) where T = T[_fromjson(T, x) for x
 for (U, S) ∈ ((UInt8, Int8), (UInt16, Int16), (UInt32, Int32), (UInt64, Int64))
   @eval _convert(::Type{Vector{$U}}, v::Vector{$S}) = Vector{$U}(reinterpret($U, v))
   @eval _convert(::Type{Vector{$S}}, v::Vector{$U}) = Vector{$S}(reinterpret($S, v))
+  S === Int64 || @eval _convert(::Type{Vector{$U}}, v::Vector{Int64}) = $U[_unsigned($U, $S, x) for x ∈ v]
 end
+
+_unsigned(::Type{U}, ::Type{S}, x) where {U,S} = typemin(S) ≤ x < 0 ? x % U : convert(U, x)
 
 function _setfield!(msg::Message, name::Symbol, ::Type{T}, v) where T
   try
