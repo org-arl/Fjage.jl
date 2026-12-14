@@ -17,6 +17,7 @@ const JSON = Fjage.JSON
   gain::Float64 = 0.0
   count::Int = 0
   bytes::Union{Vector{UInt8},Nothing} = nothing
+  sbytes::Vector{Int8} = Int8[]
   words::Vector{UInt16} = UInt16[]
   signal::Union{Vector{ComplexF64},Nothing} = nothing
   peer::Union{AgentID,Nothing} = nothing
@@ -298,6 +299,7 @@ end
   @test isequal(msg.floats, [1.0, NaN, Inf])
   @test msg.bytes == UInt8[1, 200]
   @test msg.words == UInt16[1, 65535]
+  @test roundtrip(LTDataNtf(sbytes=Int8[1, -56])).sbytes == Int8[1, -56]
   @test msg.signal == [1.0 + 2.0im, 3.0 + 4.0im]
   @test msg.kinds == [:p]
   @test msg.peer == AgentID("x")
@@ -330,6 +332,13 @@ end
   msg = inflate("org.arl.fjage.test.LTUnknown", """{"z": {"clazz": "[D", "data": "$data"}, "z__isComplex": true}""")
   @test msg.z == [1.0 + 2.0im, 3.0 + 4.0im]
   @test !haskey(msg, :z__isComplex)
+  bytes = """{"clazz": "[B", "data": "$(Base64.base64encode(UInt8[1, 200, 2]))"}"""
+  @test decoded(bytes) == UInt8[1, 200, 2]
+  @test decoded(bytes) isa Vector{UInt8}
+  @test decoded("""{"k": $bytes}""")["k"] isa Vector{UInt8}
+  @test inflate("org.arl.fjage.test.LTUnknown", """{"b": $bytes}""").b isa Vector{UInt8}
+  @test ltdata("""{"sbytes": $bytes}""").sbytes == Int8[1, -56, 2]
+  @test ltdata("""{"bytes": $bytes}""").bytes == UInt8[1, 200, 2]
 end
 
 @testset "Gateway default timeouts" begin
