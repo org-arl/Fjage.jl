@@ -177,14 +177,17 @@ function set!(aid::AgentID, param, value, ::Type{T}; index=-1, timeout=_timeout(
 end
 
 function _typed(::Type{T}, v, param, verb) where T
-  if v !== nothing || Nothing <: T
-    try
-      return _fromjson(T, v)::T
-    catch
-    end
+  v === nothing && !(Nothing <: T) && throw(ProtocolError(_mismatch(T, v, param, verb)))
+  try
+    return _fromjson(T, v)::T
+  catch ex
+    ex isa InterruptException && rethrow()
+    cause = first(eachline(IOBuffer(sprint(showerror, ex))))
+    throw(ProtocolError("$(_mismatch(T, v, param, verb)): $cause"))
   end
-  throw(ProtocolError("parameter $param $verb $(repr(v)), not a $T"))
 end
+
+_mismatch(T, v, param, verb) = "parameter $param $verb $(repr(v)), not a $T"
 
 function _paramrequest(aid::AgentID, req, timeout)
   rsp = request(aid, req, timeout)
