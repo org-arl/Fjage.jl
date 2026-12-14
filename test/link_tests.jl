@@ -216,7 +216,7 @@ end
   # sentAt is left for the container to fill in
   req = ShellExecReq(recipient=AgentID("shell"), command="1+2")
   @test send(gw, req) == true
-  @test get(take!(sent)["data"], "sentAt", 0) == 0
+  @test !haskey(take!(sent)["data"], "sentAt")
   @test req.sentAt == 0
   @test receive(gw, "no-such-id", 200) === nothing
   rsp = receive(gw, req.messageID, 2000)
