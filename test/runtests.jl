@@ -83,10 +83,10 @@ try
       @test any(a -> a.name == "shell", alist)
     end
 
-    @testset "containsagent" begin
-      @test containsagent(gw, "shell") == true
-      @test containsagent(gw, AgentID("shell")) == true
-      @test containsagent(gw, "org.arl.dummy.NoSuchAgent") == false
+    @testset "canlocateagent" begin
+      @test canlocateagent(gw, "shell") == true
+      @test canlocateagent(gw, AgentID("shell")) == true
+      @test canlocateagent(gw, "org.arl.dummy.NoSuchAgent") == false
     end
 
     @testset "services" begin
@@ -108,7 +108,7 @@ try
       @test length(agentsforservice(gw, svc)) == 1
       nm = split("shell,ignored", ",")[1]
       @test nm isa SubString{String}
-      @test containsagent(gw, nm) == true
+      @test canlocateagent(gw, nm) == true
       @test agent(gw, nm).name == "shell"
     end
 
@@ -378,7 +378,7 @@ try
       @test "julia-agent" ∈ first.(ps(c))
       @test_throws ArgumentError add(c, "shell", SlaveTestAgent())
       @test AgentID("julia-agent") ∈ agents(gw)
-      @test containsagent(gw, "julia-agent") == true
+      @test canlocateagent(gw, "julia-agent") == true
       @test canlocateagent(c, name(gw)) == true
       rsp = request(sa, ShellExecReq(recipient=AgentID("shell"), command="1+2"), 5000)
       @test typeof(rsp) <: Message
@@ -396,7 +396,7 @@ try
       rsp = receive(gw, 10000)
       @test typeof(rsp) <: Message
       @test rsp.performative == Performative.AGREE
-      @test containsagent(gw, "shell") == true
+      @test canlocateagent(gw, "shell") == true
     end
 
     # issue #21

@@ -60,7 +60,7 @@ timeouts, which are used when a call does not specify one:
 
 - A timeout for requests and parameter access (`request()`, `<<`, `get()`, `set!()`),
   which is 1 second unless configured.
-- A timeout for directory queries (`agents()`, `services()`, `containsagent()`,
+- A timeout for directory queries (`agents()`, `services()`, `canlocateagent()`,
   `agentforservice()`, `agentsforservice()`), which is 6 seconds unless configured.
 
 They can be set for a gateway when it is created, or later:
