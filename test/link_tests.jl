@@ -106,7 +106,7 @@ end
   @test agentforservice(gw, "nobody", 10000) === nothing
   @test_throws FjageTimeoutError agents(gw, 200)
   @test_throws FjageTimeoutError agents(gw, 0)
-  @test_throws FjageTimeoutError containsagent(gw, "x", 200)
+  @test_throws FjageTimeoutError canlocateagent(gw, "x", 200)
   @test_throws FjageTimeoutError agentsforservice(gw, "x", 200)
   t = @elapsed @test_throws FjageTimeoutError agents(gw)
   @test 0.25 < t < 2.0
@@ -140,7 +140,7 @@ end
   @test_throws GatewayClosedError agent(gw, "shell") << ShellExecReq(command="1+2")
   @test_throws GatewayClosedError agents(gw)
   @test_throws GatewayClosedError services(gw)
-  @test_throws GatewayClosedError containsagent(gw, "shell")
+  @test_throws GatewayClosedError canlocateagent(gw, "shell")
   @test_throws GatewayClosedError agentforservice(gw, "svc")
   @test_throws GatewayClosedError agentsforservice(gw, "svc")
   @test_throws GatewayClosedError get(agent(gw, "shell"), "language")
@@ -182,9 +182,11 @@ end
   @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="two")) == true
   rsp = request(gw, ShellExecReq(recipient=AgentID("shell"), command="ask"), 10000)
   @test rsp isa Message
-  @test containsagent(gw, "a") == true
-  @test containsagent(gw, AgentID("a")) == true
-  @test containsagent(gw, "b") == false
+  @test canlocateagent(gw, "a") == true
+  @test canlocateagent(gw, AgentID("a")) == true
+  @test canlocateagent(gw, "b") == false
+  @test (@test_deprecated containsagent(gw, "a")) == true
+  @test (@test_deprecated containsagent(gw, AgentID("b"))) == false
   @test [take!(received) for _ ∈ 1:3] == ["one", "two", "ask"]
   # a full queue drops the oldest messages
   lock(gw.link.lock) do

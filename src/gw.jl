@@ -207,17 +207,28 @@ function agents(gw::Gateway, timeout=gw.directory_timeout[])
 end
 
 """
-    containsagent(gw, aid[, timeout])
+    canlocateagent(gw, aid[, timeout])
 
 Check if an agent is visible through the gateway. This includes agents running on the
-master container, and on any container connected to it. Throws `FjageTimeoutError` if
-the master container does not respond within `timeout` milliseconds.
+master container, and on any container or gateway connected to it. Throws
+`FjageTimeoutError` if the master container does not respond within `timeout`
+milliseconds.
 """
-containsagent(gw::Gateway, aid::AgentID, timeout=gw.directory_timeout[]) = containsagent(gw, aid.name, timeout)
+canlocateagent(gw::Gateway, aid::AgentID, timeout=gw.directory_timeout[]) = canlocateagent(gw, aid.name, timeout)
 
-function containsagent(gw::Gateway, aid::AbstractString, timeout=gw.directory_timeout[])
+function canlocateagent(gw::Gateway, aid::AbstractString, timeout=gw.directory_timeout[])
   rsp = _query(gw, JsonObject("action" => "agents"), timeout)
   aid ∈ get(rsp, "agentIDs", ())
+end
+
+"""
+    containsagent(gw, aid[, timeout])
+
+Deprecated. Use `canlocateagent(gw, aid[, timeout])` instead.
+"""
+function containsagent(gw::Gateway, aid, timeout=gw.directory_timeout[])
+  Base.depwarn("`containsagent(gw, aid)` is deprecated, use `canlocateagent(gw, aid)` instead.", :containsagent)
+  canlocateagent(gw, aid, timeout)
 end
 
 """
