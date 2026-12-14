@@ -311,6 +311,7 @@ function _prepare(msg::Message)
   data = JSON.Object{Symbol,Any}()
   for k ∈ keys(msg)
     v = msg[k]
+    k === :sentAt && v == 0 && continue
     # multidimensional arrays are serialized in Fortran memory order
     if v isa AbstractArray{<:Complex}
       data[k] = _array(reinterpret(real(eltype(v)), vec(transpose(v))))
