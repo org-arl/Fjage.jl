@@ -266,7 +266,7 @@ function _b64toarray(v)
   try
     dtype = v["clazz"]
     if dtype == "[B"  # byte array
-      dtype = Int8
+      dtype = UInt8
     elseif dtype == "[S"  # short array
       dtype = Int16
     elseif dtype == "[I"  # integer array

@@ -230,6 +230,7 @@ _convert(::Type{Vector{T}}, v::AbstractVector) where T = T[_fromjson(T, x) for x
 
 for (U, S) ∈ ((UInt8, Int8), (UInt16, Int16), (UInt32, Int32), (UInt64, Int64))
   @eval _convert(::Type{Vector{$U}}, v::Vector{$S}) = Vector{$U}(reinterpret($U, v))
+  @eval _convert(::Type{Vector{$S}}, v::Vector{$U}) = Vector{$S}(reinterpret($S, v))
 end
 
 function _setfield!(msg::Message, name::Symbol, ::Type{T}, v) where T
