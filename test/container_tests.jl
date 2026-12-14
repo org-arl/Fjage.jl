@@ -681,7 +681,7 @@ end
   @test rsp isa CTMsg
   @test rsp.x == 42
   @test request(a, CTReq(recipient=AgentID("echo")), CTMsg) isa CTMsg
-  @test request(a, CTReq(recipient=AgentID("plain")), CTMsg, 5000) === nothing
+  @test request(a, CTReq(recipient=AgentID("plain")), CTMsg, 300) === nothing
   rsp = @inferred Union{CTMsg,BareMessage,Nothing} request(a, CTReq(recipient=AgentID("plain")), Union{CTMsg,BareMessage}, 5000)
   @test rsp isa BareMessage
   @test rsp.performative == Performative.NOT_UNDERSTOOD

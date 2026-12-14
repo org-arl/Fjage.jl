@@ -2,6 +2,9 @@ export Performative, Message, BareMessage, GenericMessage, @message, registermes
 
 # global variables
 const _messageclasses = Dict{String,DataType}()
+const _messageclasses_lock = ReentrantLock()
+
+_setmessageclass(classname, T) = @lock _messageclasses_lock _messageclasses[classname] = T
 const _idrng = Ref{Xoshiro}()
 const _idlock = ReentrantLock()
 
@@ -60,7 +63,7 @@ function _message(classname, perf, sdef)
       @kwdef mutable struct $(T) <: $(P); $(fields...); end
       Fjage.classname(::Type{$(T)}) = $(classname)
       Fjage.classname(::$(T)) = $(classname)
-      Fjage._messageclasses[$(classname)] = $(T)
+      Fjage._setmessageclass($(classname), $(T))
       $extra1
       $extra2
     end
@@ -77,7 +80,7 @@ function _message(classname, perf, sdef)
       @kwdef mutable struct $(T) <: Message; $(fields...); end
       Fjage.classname(::Type{$(T)}) = $(classname)
       Fjage.classname(::$(T)) = $(classname)
-      Fjage._messageclasses[$(classname)] = $(T)
+      Fjage._setmessageclass($(classname), $(T))
     end
   else
     @error "Bad message definition"
@@ -133,7 +136,7 @@ function registermessages(msg=subtypes(Message))
     T <: GenericMessage && continue
     if applicable(classname, T)
       s = classname(T)
-      _messageclasses[s] = T
+      _setmessageclass(s, T)
     end
     registermessages(subtypes(T))
   end
@@ -179,19 +182,19 @@ julia> classname(MyNtf())
 function registermessage(classname::AbstractString, T::Type{<:Message})
   isconcretetype(T) || throw(ArgumentError("message type $T must be concrete"))
   cname = String(classname)
-  old = get(_messageclasses, cname, nothing)
+  old = @lock _messageclasses_lock get(_messageclasses, cname, nothing)
   old === nothing || old === T || @warn "Message class $cname already registered as $old, replacing with $T"
   @eval begin
     Fjage.classname(::Type{$T}) = $cname
     Fjage.classname(::$T) = $cname
   end
-  _messageclasses[cname] = T
+  _setmessageclass(cname, T)
   T
 end
 
 function _messageclass_lookup(classname::AbstractString)
-  haskey(_messageclasses, classname) && return _messageclasses[classname]
-  GenericMessage{Symbol(classname)}
+  T = @lock _messageclasses_lock get(_messageclasses, classname, nothing)
+  T === nothing ? GenericMessage{Symbol(classname)} : T
 end
 
 # helper function to see if a message matches a filter
@@ -209,10 +212,28 @@ function _matches(filt, msg)
   false
 end
 
-function _expect(rsp, ::Type{T}) where T
-  rsp isa T && return rsp
-  rsp === nothing || @debug "Ignored reply $(rsp), expected $(T)"
+const REQUEST_PRIORITY = -200
+
+struct Reply{T}
+  id::String
+end
+
+_matches(filt::Reply{T}, msg::Message) where T = msg isa T && msg.inReplyTo == filt.id
+
+_monotonic() = time_ns() / 1e9
+_deadline(timeout) = timeout < 0 ? Inf : _monotonic() + timeout / 1000
+
+function _check_ontimeout(ontimeout)
+  ontimeout ∈ (:warn, :ignore, :call) || ontimeout isa Function || throw(ArgumentError(
+    "ontimeout must be :warn, :ignore, :call or a function, got $(repr(ontimeout))"))
   nothing
+end
+
+function _timedout(f, ontimeout, owner, req)
+  ontimeout === :warn && return @warn "[$(owner)] No reply to $(req)"
+  ontimeout === :ignore && return nothing
+  ontimeout === :call && return f(nothing)
+  ontimeout()
 end
 
 _is_symbol_type(::Type{T}) where T = Symbol <: T && T !== Any
