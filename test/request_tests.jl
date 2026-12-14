@@ -144,6 +144,27 @@ end
   shutdown(c)
 end
 
+@testset "MessageBehavior stopped while requests wait (agent)" begin
+  c, a = rtcontainer()
+  called = Channel{Any}(10)
+  b = request(rsp -> put!(called, rsp), a, rtreq(0, "nobody"), 5000; ontimeout=:call)
+  blocking = @async request(a, rtreq(0, "nobody"), 5000)
+  receiving = @async receive(a, RTNtf, 5000)
+  mb = MessageBehavior((a, b, msg) -> nothing, RTNtf)
+  add(a, mb)
+  sleep(0.1)
+  stop(mb)
+  @test rtwait(() -> mb.agent === nothing)
+  sleep(0.1)
+  @test !isready(called)
+  @test !done(b)
+  @test !istaskdone(blocking)
+  @test !istaskdone(receiving)
+  @test stop(mb) === nothing
+  stop(b)
+  shutdown(c)
+end
+
 @testset "conversation (agent)" begin
   c, a = rtcontainer()
   log = Channel{Any}(20)
