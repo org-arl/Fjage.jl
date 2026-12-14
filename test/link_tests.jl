@@ -454,6 +454,8 @@ end
   @test_throws ProtocolError set!(a, "adjusted", 12000, Int)
   err = outcome(() -> set!(a, "adjusted", 12000, Int))
   @test occursin("was set to 11999.5", err.msg)
+  @test occursin("InexactError", err.msg)
+  @test !occursin('\n', outcome(() -> get(a, "mode", Int)).msg)
   close(gw)
   close(server)
 end
