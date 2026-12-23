@@ -8,9 +8,25 @@ export Behavior, done, priority, block, restart, stop, isblocked, OneShotBehavio
 export WakerBehavior, TickerBehavior, MessageBehavior, ParameterMessageBehavior, BackoffBehavior, PoissonBehavior
 export backoff, tickcount
 
+"""
+Base type for platforms. A platform provides the clock and the timing for the
+containers that run on it. `RealTimePlatform` is the only platform available.
+"""
 abstract type Platform end
+
 abstract type Container end
+
+"""
+Base type for agents. Agent types are defined with the `@agent` macro, which adds
+the fields that an agent needs.
+"""
 abstract type Agent end
+
+"""
+Base type for behaviors. A behavior is added to an agent with `add()`, and carries
+out a part of the work of the agent, such as handling a message or running
+periodically.
+"""
 abstract type Behavior end
 
 ### fallbacks

@@ -31,7 +31,19 @@ topic(owner, aid::AgentID) = aid.istopic ? aid : AgentID(aid.name*"__ntf", true,
 topic(owner, aid::AgentID, topic2::AbstractString) = AgentID(aid.name*"__"*topic2*"__ntf", true, owner)
 
 name(aid::AgentID) = aid.name
+
+"""
+    owner(aid::AgentID)
+
+Return the gateway or agent that owns the AgentID, or `nothing` if it has no owner.
+"""
 owner(aid::AgentID) = aid.owner
+
+"""
+    istopic(aid::AgentID)
+
+Return `true` if the AgentID names a topic, and `false` if it names an agent.
+"""
 istopic(aid::AgentID) = aid.istopic
 
 # AgentIDs are equal irrespective of their owner if other fields are the same

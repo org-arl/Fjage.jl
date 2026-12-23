@@ -115,6 +115,11 @@ macro message(classname, sdef)
   _message(classname, perf, sdef)
 end
 
+"""
+    clone(msg::Message)
+
+Return a deep copy of a message, with a new message ID.
+"""
 function clone(original::Message)
   cloned = deepcopy(original)
   cloned.messageID = _newid()

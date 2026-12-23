@@ -2,8 +2,9 @@
 Julia-fjåge gateway, standalone container, and slave container.
 
 Notes:
-- The `Gateway` is not thread-safe, and should only be used from a single task/thread.
-- Containers and agents are designed to be safe to use from multiple threads.
+- A `Gateway` may be used from several tasks and threads at the same time.
+- The behaviors of an agent run as tasks that take turns. An agent that starts its
+  own threads must synchronize them itself.
 """
 module Fjage
 
@@ -13,6 +14,10 @@ using InteractiveUtils: subtypes
 
 export BLOCKING
 
+"""
+Timeout that makes a call wait until a response arrives, however long that takes.
+Any negative timeout does the same.
+"""
 const BLOCKING = -1
 const MAX_QUEUE_LEN = 256
 const _dropped_msgs = Threads.Atomic{Int}(0)

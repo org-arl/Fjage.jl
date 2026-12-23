@@ -108,7 +108,8 @@ field that cannot be converted keeps its default value, and a warning is logged.
 list in a field with no declared type, such as a field of a `GenericMessage`, becomes
 a vector of the type of its elements if they are all of one type, a `Vector{Float64}`
 if they are a mix of integers and floating point numbers, and a `Vector{Any}`
-otherwise.
+otherwise. A byte array in a field with no declared type becomes a `Vector{UInt8}`.
+A field declared as `Vector{Int8}` receives signed bytes.
 
 When strict typing is not required, one can use the dictionary-like
 `GenericMessage` message type:
@@ -144,11 +145,16 @@ rsp = request(gw, GetFileReq(recipient=shell, filename="/tmp/x"), GetFileRsp)
 rsp = request(gw, GetFileReq(recipient=shell, filename="/tmp/x"), Union{GetFileRsp,BareMessage})
 ntf = receive(gw, MyNtf, 1000)
 ```
-The first call returns a `GetFileRsp`, or `nothing` if no response arrives in time
-or the response is of any other type. The second call also returns a plain reply, so
-that a refusal can be told apart from a timeout.
+The first call returns a `GetFileRsp`, or `nothing` if none arrives in time. It waits
+until its timeout for a response of that type, and does not take responses of other
+types. The second call also returns a plain reply, so that a refusal
+can be told apart from a timeout.
 
 ## API
+
+```@docs
+Fjage.Performative
+```
 
 ```@autodocs
 Modules = [Fjage]
