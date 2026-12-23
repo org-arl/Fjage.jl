@@ -3,7 +3,7 @@ export Container, StandaloneContainer, SlaveContainer, canlocateagent, containsa
 export register, deregister, services, add, agentforservice, agentsforservice, canlocateagent, ps
 export name!, state, autoclone, autoclone!, addlistener, removelistener, buildversion
 export queuesize!, platformsend, loglevel!, store
-export Agent, @agent, name, platform, send, subscribe, unsubscribe, die, stop, receive, request
+export Agent, @agent, name, platform, send, subscribe, unsubscribe, stop, receive, request
 export Behavior, done, priority, block, restart, stop, isblocked, OneShotBehavior, CyclicBehavior
 export WakerBehavior, TickerBehavior, MessageBehavior, ParameterMessageBehavior, BackoffBehavior, PoissonBehavior
 export backoff, tickcount
