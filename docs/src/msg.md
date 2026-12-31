@@ -111,6 +111,38 @@ if they are a mix of integers and floating point numbers, and a `Vector{Any}`
 otherwise. A byte array in a field with no declared type becomes a `Vector{UInt8}`.
 A field declared as `Vector{Int8}` receives signed bytes.
 
+A vector of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `UInt32`, `Int64`, `UInt64`,
+`Float32` or `Float64` is sent in a packed base64 form. Java reads this form only
+into an array of primitives, such as `int[]` or `float[]`. A field that is a list or
+an array of objects in the Java class, such as `List<Integer>` or `Double[]`, must be
+sent as a plain list instead, or Java drops the whole message. Declare such a field
+with an element type that also allows `nothing`, which matches the Java type, since
+an element of a Java list may be `null`:
+```julia
+julia> @message "org.arl.fjage.demo.RouteNtf" struct RouteNtf
+         samples::Vector{Float32} = Float32[]             # float[] in Java
+         hops::Vector{Union{Int32,Nothing}} = []          # List<Integer> in Java
+       end;
+
+julia> ntf = RouteNtf(samples=[0.5, 1.5], hops=[1, 2, 3]);
+
+julia> ntf.hops
+3-element Vector{Union{Nothing, Int32}}:
+ 1
+ 2
+ 3
+```
+Here `samples` is sent in the packed form and `hops` as the plain list `[1,2,3]`. A
+`null` in a list received from Java becomes `nothing`.
+
+A `GenericMessage` has no declared field types, so the type of the value decides the
+form. To send a plain list, assign a vector with such an element type:
+```julia
+julia> msg = GenericMessage("org.arl.fjage.demo.RouteNtf");
+
+julia> msg.hops = Union{Int32,Nothing}[1, 2, 3];
+```
+
 When strict typing is not required, one can use the dictionary-like
 `GenericMessage` message type:
 ```julia

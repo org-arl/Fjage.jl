@@ -19,6 +19,8 @@ const JSON = Fjage.JSON
   bytes::Union{Vector{UInt8},Nothing} = nothing
   sbytes::Vector{Int8} = Int8[]
   words::Vector{UInt16} = UInt16[]
+  ints::Vector{Int32} = Int32[]
+  hops::Vector{Union{Int32,Nothing}} = []
   signal::Union{Vector{ComplexF64},Nothing} = nothing
   peer::Union{AgentID,Nothing} = nothing
   extra::Any = nothing
@@ -314,6 +316,27 @@ end
   @test msg.signal == [1.0 + 2.0im, 3.0 + 4.0im]
   @test msg.kinds == [:p]
   @test msg.peer == AgentID("x")
+end
+
+@testset "list fields" begin
+  encoded(msg) = JSON.parse(JSON.json(Fjage._prepare(msg)[2]))
+  data = encoded(LTDataNtf(ints=[1, 2, 3], hops=[1, 2, 3]))
+  @test data["ints"]["clazz"] == "[I"
+  @test data["hops"] == [1, 2, 3]
+  @test encoded(LTDataNtf(hops=[1, nothing, 3]))["hops"] == [1, nothing, 3]
+  @test encoded(LTDataNtf())["hops"] == []
+  msg = ltdata("""{"hops": [4, null, 6]}""")
+  @test msg.hops isa Vector{Union{Int32,Nothing}}
+  @test isequal(msg.hops, [4, nothing, 6])
+  msg = roundtrip(LTDataNtf(hops=[1, nothing, 3]))
+  @test msg.hops isa Vector{Union{Int32,Nothing}}
+  @test isequal(msg.hops, [1, nothing, 3])
+  msg = GenericMessage("org.arl.fjage.test.LTUnknown")
+  msg.ints = Int32[1, 2, 3]
+  msg.hops = Union{Int32,Nothing}[1, 2, 3]
+  data = encoded(msg)
+  @test data["ints"]["clazz"] == "[I"
+  @test data["hops"] == [1, 2, 3]
 end
 
 @testset "decoding of values with no declared type" begin
