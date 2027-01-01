@@ -202,6 +202,8 @@ end
     extra = ShellExecReq(recipient=AgentID("shell"), command="extra")
     @test send(gw, extra) == false
     @test request(gw, extra, -1) === nothing
+    @test_throws FjageTimeoutError get(agent(gw, "shell"), "x"; timeout=-1)
+    @test_throws FjageTimeoutError set!(agent(gw, "shell"), "x", 1; timeout=-1)
     @test fetch(request(rsp -> rsp, gw, extra, -1; ontimeout=() -> :timedout)) === :timedout
     @test length(gw.link.outbox) == Fjage.MAX_QUEUE_LEN
     @test occursin("\"1\"", first(gw.link.outbox))
@@ -667,6 +669,15 @@ end
     b = request(rsp -> rsp, a, extra, -1; ontimeout=() -> :timedout)
     @test timedwait(() -> isready(b), 10.0) === :ok
     @test fetch(b) === :timedout
+    b = send(b -> receive(b, 100), a, extra)
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test fetch(b) === nothing
+    # a message that reaches a local subscriber is sent, even if the master cannot get it
+    news = topic("news")
+    subscribe(a, news)
+    @test send(a, ShellExecReq(recipient=news)) == true
+    @test send(a, ShellExecReq(recipient=topic("unheard"))) == false
+    unsubscribe(a, news)
     empty!(c.link.outbox)
     c.link.state = :connected
   end
@@ -690,6 +701,8 @@ end
   @test_throws AuthFailureError agentsforservice(a, "svc")
   @test_throws AuthFailureError canlocateagent(c, "remote")
   @test_throws AuthFailureError ps(c)
+  @test_throws AuthFailureError add(c, "late", LTAgent())
+  @test !containsagent(c, "late")
   @test send(a, ShellExecReq(recipient=remote)) == true
   @test send(a, ShellExecReq()) == false
   @test send(c, ShellExecReq()) == false
@@ -710,10 +723,10 @@ end
     @test_throws AuthFailureError fetch(b)
     @test take!(errors) isa AuthFailureError
     b = send(a, ShellExecReq(recipient=remote)) do b
-      outcome(() -> receive(b, 10000))
+      outcome(() -> receive(b, 10000)), outcome(() -> receive(b, 10000))
     end
     @test timedwait(() -> isready(b), 10.0) === :ok
-    @test fetch(b) isa AuthFailureError
+    @test all(ex -> ex isa AuthFailureError, fetch(b))
     b = send(b -> receive(b, 10000), AgentID("remote", a), ShellExecReq(); onerror=err -> put!(errors, err))
     @test timedwait(() -> isready(b), 10.0) === :ok
     @test take!(errors) isa AuthFailureError

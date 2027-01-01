@@ -163,7 +163,9 @@ When a gateway is closed, or loses its connection with `reconnect=false`, every
 waiting call fails with `GatewayClosedError` or `ConnectionLostError`. After that,
 `send()`, `subscribe()` and `unsubscribe()` return `false`, `close()` and `flush()`
 do nothing, and all other calls throw `GatewayClosedError`. Messages that are still
-queued are discarded, so call `drain()` before `close()` if they must be sent.
+queued are discarded, so call `drain()` before `close()` if they must be sent. This
+includes messages sent right after the gateway is created, since it queues messages
+for a short time while it completes its connection.
 
 The master container may deny a message or a query from the gateway. A denied
 `request()`, `get()`, `set!()` or directory query throws `AuthFailureError`.

@@ -357,9 +357,9 @@ containsagent(c::Container, name::AbstractString) = name ∈ keys(c.agents)
 Check if an agent is running in the container, or in any of the remote containers.
 
 A slave container asks the master container for the agents in all containers and
-gateways connected to it, and throws `FjageTimeoutError` if it does not respond within
-`timeout` milliseconds. A slave container that is not running only knows its own
-agents.
+gateways connected to it. It throws `FjageTimeoutError` if the master container does
+not respond within `timeout` milliseconds, and `AuthFailureError` if it denies the
+query. A slave container that is not running only knows its own agents.
 """
 canlocateagent(c::StandaloneContainer, a, timeout=nothing) = containsagent(c, a)
 
@@ -398,7 +398,11 @@ services(c::Container) = collect(keys(c.services))
     add(container::Container, name, agent)
 
 Run an agent in a container. If the name is not specified, a unique name is randomly
-generated.
+generated. Throws `ArgumentError` if the name is in use.
+
+A running slave container asks the master container whether the name is in use. It
+throws `FjageTimeoutError` if the master container does not respond, and
+`AuthFailureError` if it denies the query. The agent is not added in either case.
 """
 function add(c::Container, name::AbstractString, a::Agent)
   startswith(name, "gateway-") && throw(ArgumentError("Agent names starting with gateway- are reserved"))
@@ -534,12 +538,18 @@ function _deny(c::SlaveContainer, id)
   for a ∈ values(c.agents)
     lock(a._processmsg) do
       for (filt, ch, _) ∈ a._listeners
-        filt isa Reply && filt.id == id && isopen(ch) && !isready(ch) && put!(ch, err)
+        filt isa Reply && filt.id == id || continue
+        try
+          isready(ch) || put!(ch, err)
+        catch
+          # channel closed by a listener that is deregistering
+        end
       end
     end
   end
   nothing
 end
+
 _shutdown(c::SlaveContainer) = shutdown(platform(c))
 
 """
@@ -634,9 +644,10 @@ end
 Lookup any agent providing the service `svc`, and return an `AgentID` owned
 by `owner`. Returns `nothing` if no agent providing specified service found.
 
-A slave container asks the master container, and throws `FjageTimeoutError` if it
-does not respond within `timeout` milliseconds. A slave container that is not
-running returns `nothing`.
+A slave container asks the master container. It throws `FjageTimeoutError` if the
+master container does not respond within `timeout` milliseconds, and
+`AuthFailureError` if it denies the query. A slave container that is not running
+returns `nothing`.
 """
 function agentforservice(c::StandaloneContainer, svc::AbstractString, owner::Agent, timeout=nothing)
   svc ∈ keys(c.services) || return nothing
@@ -649,9 +660,10 @@ end
 Lookup all agents providing the service `svc`, and return list of `AgentID` owned
 by `owner`. Returns an empty list if no agent providing specified service found.
 
-A slave container asks the master container, and throws `FjageTimeoutError` if it
-does not respond within `timeout` milliseconds. A slave container that is not
-running returns an empty list.
+A slave container asks the master container. It throws `FjageTimeoutError` if the
+master container does not respond within `timeout` milliseconds, and
+`AuthFailureError` if it denies the query. A slave container that is not running
+returns an empty list.
 """
 function agentsforservice(c::StandaloneContainer, svc::AbstractString, owner::Agent, timeout=nothing)
   svc ∈ keys(c.services) || return AgentID[]
@@ -685,9 +697,10 @@ Get a list of agents running in a container. The list contains tuples of agent
 name and agent type. The agent type may be an empty string for agents running in
 remote containers, if the containers do not support type query.
 
-A slave container asks the master container, and throws `FjageTimeoutError` if it
-does not respond within `timeout` milliseconds. A slave container that is not
-running lists only its own agents.
+A slave container asks the master container. It throws `FjageTimeoutError` if the
+master container does not respond within `timeout` milliseconds, and
+`AuthFailureError` if it denies the query. A slave container that is not running
+lists only its own agents.
 """
 ps(c::StandaloneContainer, timeout=nothing) = _agents_types(c)
 
@@ -774,7 +787,7 @@ function _deliver(c::SlaveContainer, msg::Message, relay::Bool)
         "data" => data
       )
     ))
-    return _transmit(c.link, json)
+    return _transmit(c.link, json) || !isempty(get(c.topics, msg.recipient, ()))
   end
   # undeliverable
   if !istopic(msg.recipient)
@@ -1157,9 +1170,10 @@ deregister(a::Agent, svc::AbstractString) = deregister(container(a), AgentID(a),
 Find an agent providing a specified service. Returns an owned `AgentID` for the
 service provider, if one is found, `nothing` otherwise.
 
-In a slave container, the master container is asked, and `FjageTimeoutError` is
-thrown if it does not respond within `timeout` milliseconds. The timeout defaults
-to the container's default timeout for directory queries.
+In a slave container, the master container is asked. `FjageTimeoutError` is thrown
+if it does not respond within `timeout` milliseconds, and `AuthFailureError` if it
+denies the query. The timeout defaults to the container's default timeout for
+directory queries.
 """
 function agentforservice(a::Agent, svc::AbstractString, timeout=_directory_timeout(container(a)))
   agentforservice(container(a), svc, a, timeout)
@@ -1172,9 +1186,10 @@ Get a list of agents providing a specified service. Returns a list of owned
 `AgentID` for the service providers. The list may be empty if no service providers
 are found.
 
-In a slave container, the master container is asked, and `FjageTimeoutError` is
-thrown if it does not respond within `timeout` milliseconds. The timeout defaults
-to the container's default timeout for directory queries.
+In a slave container, the master container is asked. `FjageTimeoutError` is thrown
+if it does not respond within `timeout` milliseconds, and `AuthFailureError` if it
+denies the query. The timeout defaults to the container's default timeout for
+directory queries.
 """
 function agentsforservice(a::Agent, svc::AbstractString, timeout=_directory_timeout(container(a)))
   agentsforservice(container(a), svc, a, timeout)

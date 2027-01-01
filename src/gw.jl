@@ -287,8 +287,8 @@ end
 
 Close a gateway connection to the master container. Calls waiting on the gateway
 fail with `GatewayClosedError`. Messages that are queued while the gateway is
-reconnecting are discarded, so call `drain(gw)` first if they must be sent. Closing a
-closed gateway does nothing.
+connecting or reconnecting are discarded, so call `drain(gw)` first if they must be
+sent. Closing a closed gateway does nothing.
 """
 Base.close(gw::Gateway) = _close(gw, GatewayClosedError("gateway closed"))
 
@@ -296,8 +296,10 @@ Base.close(gw::Gateway) = _close(gw, GatewayClosedError("gateway closed"))
     drain(gw[, timeout])
 
 Wait until all outgoing messages queued before the call are written to the
-connection. Messages are only queued while the gateway is reconnecting, so the call
-returns at once when the gateway is connected. The timeout is specified in
+connection. Messages are only queued while the gateway is connecting or
+reconnecting, so the call returns at once when the gateway is connected. A new
+gateway is still connecting for a short time after it is created. The timeout is
+specified in
 milliseconds, and defaults to 5 seconds. A negative timeout waits until the gateway
 reconnects or is closed.
 
@@ -547,7 +549,9 @@ function _send_listening(gw::Gateway, msg, filt, once)
   end
   try
     sent = send(gw, msg)
-    sent || _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
+    if !sent && _isclosed(gw)
+      throw(GatewayClosedError("gateway is closed"))
+    end
     l, sent
   catch
     @lock gw.msgs_lock _unlisten(gw, l)

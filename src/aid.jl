@@ -95,7 +95,8 @@ end
 
 Send a request to the specified agent, and return at once. The block is called later
 with the response. The agentID (`aid`) must be an "owned" agentID. See the same form
-of `request()` for a gateway or an agent, whichever owns the agentID, for details.
+of `request()` for a gateway or an agent, whichever owns the agentID, for details,
+and for the `onerror` keyword that an agent also takes.
 """
 function request(f::Function, aid::AgentID, msg, args...; kwargs...)
   aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))

@@ -30,6 +30,7 @@ mutable struct ConversationBehavior <: Behavior
   const unread::Vector{Message}
   const action::Any
   const onerror::Any
+  denial::Union{Nothing,AuthFailureError}
   task::Union{Nothing,Task}
   interrupts::Int
   value::Any
@@ -127,6 +128,8 @@ If the block throws an error, `onerror` decides what happens, as for
 `request(a, msg) do rsp ... end`. In a slave container, `receive(b, ...)` throws an
 `AuthFailureError` in the block if the master container denies the request.
 
+If the message cannot be sent, the block still runs, and gets no replies.
+
 # Examples:
 ```julia
 send(aid, req) do b
@@ -143,7 +146,7 @@ function send(f::Function, a::Agent, msg::Message; onerror=:log)
   _check_onerror(onerror)
   filt = Reply{Message}(msg.messageID)
   b = ConversationBehavior(nothing, nothing, nothing, false, 0, filt, ReplyChannel(1), Message[], f, onerror,
-    nothing, 0, nothing, false, false)
+    nothing, nothing, 0, nothing, false, false)
   _send_listening(a, b, msg, filt)
 end
 
@@ -227,8 +230,11 @@ function _fail(b::BlockBehavior, a::Agent, ex)
   b.failed = true
   onerror = b.onerror
   onerror === :ignore && return
-  onerror === :log && return reconnect(container(a), ex) || logerror(a)
-  logerror(() -> lock(() -> onerror(ex), a._lock), a)
+  if onerror === :log
+    reconnect(container(a), ex) || logerror(a)
+  else
+    logerror(() -> lock(() -> onerror(ex), a._lock), a)
+  end
 end
 
 function stop(b::BlockBehavior)
@@ -336,6 +342,7 @@ function _receive(b::ConversationBehavior, filt, timeout)
   while true
     _collect(b)
     done(b) && _interrupt(b, "receive()")
+    b.denial === nothing || throw(b.denial)
     idx = findfirst(msg -> _matches(filt, msg), b.unread)
     idx === nothing || return popat!(b.unread, idx)
     remaining = deadline - _monotonic()
@@ -368,7 +375,7 @@ function _collect(b::ConversationBehavior)
 end
 
 _keep(::ConversationBehavior, ::Nothing) = nothing
-_keep(::ConversationBehavior, err::AuthFailureError) = throw(err)
+_keep(b::ConversationBehavior, err::AuthFailureError) = (b.denial = err; nothing)
 
 function _keep(b::ConversationBehavior, msg::Message)
   push!(b.unread, msg)
