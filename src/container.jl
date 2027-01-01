@@ -528,6 +528,18 @@ function shutdown(c::SlaveContainer)
 end
 
 _onclose(c::SlaveContainer) = shutdown(c)
+
+function _deny(c::SlaveContainer, id)
+  err = AuthFailureError("request denied by master container")
+  for a ∈ values(c.agents)
+    lock(a._processmsg) do
+      for (filt, ch, _) ∈ a._listeners
+        filt isa Reply && filt.id == id && isopen(ch) && !isready(ch) && put!(ch, err)
+      end
+    end
+  end
+  nothing
+end
 _shutdown(c::SlaveContainer) = shutdown(platform(c))
 
 """
@@ -660,10 +672,11 @@ end
     send(c::Container, msg)
 
 Send message `msg` to recipient specified in the message. Return `true` if the
-message is accepted for delivery, `false` otherwise.
+message is accepted for delivery, `false` otherwise. A message with no recipient
+cannot be delivered.
 """
-send(c::Container, msg) = _deliver(c, msg, true)
-send(c::Container, msg, relay) = _deliver(c, msg, relay)
+send(c::Container, msg) = send(c, msg, true)
+send(c::Container, msg, relay) = msg.recipient !== nothing && _deliver(c, msg, relay)
 
 """
     ps(c::Container[, timeout])
@@ -753,6 +766,7 @@ function _deliver(c::SlaveContainer, msg::Message, relay::Bool)
   if relay
     clazz, data = _prepare(msg)
     json = JSON.json(JsonObject(
+      "id" => msg.messageID,
       "action" => "send",
       "relay" => true,
       "message" => JsonObject(
@@ -1186,10 +1200,12 @@ end
 """
     send(a::Agent, msg::Message)
 
-Send a message from agent `a`.
+Send a message from agent `a`. Return `true` if the message is accepted for
+delivery, and `false` otherwise. A message with no recipient cannot be delivered.
 """
 function send(a::Agent, msg::Message)
   @debug "sending $(msg)"
+  msg.recipient === nothing && return false
   msg.sender = AgentID(a)
   msg.sentAt = currenttimemillis(a)
   _deliver(container(a), msg)
@@ -1267,7 +1283,9 @@ end
 Send a request and wait for a response. If a timeout is specified, the call blocks
 for at most `timeout` milliseconds, and a negative timeout blocks until a response
 arrives. If no timeout is specified, the default timeout of the agent's container is
-used. Returns the response message or `nothing` if no response received.
+used. Returns the response message or `nothing` if no response received. Returns
+`nothing` at once if the message cannot be sent. In a slave container, throws
+`AuthFailureError` if the master container denies the request.
 
 If a message class `T` is specified, the call waits for a response of class `T`, and
 the result is known to be a `Union{T,Nothing}`. `T` may be a union of message classes.
@@ -1289,9 +1307,12 @@ function _request(a::Agent, msg, filt, timeout)
     send(a, msg)
     return receive(a, filt, 0; priority=REQUEST_PRIORITY)
   end
-  ch = Channel{Union{Message,Nothing}}(1)
+  ch = ReplyChannel(1)
   _listen(a, ch, filt, REQUEST_PRIORITY)
-  send(a, msg)
+  if !send(a, msg)
+    _stop_listening(a, ch)
+    return nothing
+  end
   if timeout > 0
     @async begin
       delay(a, timeout)
@@ -1302,9 +1323,10 @@ function _request(a::Agent, msg, filt, timeout)
       end
     end
   end
-  msg = take!(ch)
+  rsp = take!(ch)
   _stop_listening(a, ch)
-  msg
+  rsp isa AuthFailureError && throw(rsp)
+  rsp
 end
 
 """

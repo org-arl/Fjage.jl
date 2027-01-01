@@ -15,6 +15,11 @@ end
 
 @agent struct CTAgent end
 
+# agent that never replies
+@agent struct CTQuietAgent end
+
+Fjage.init(::CTQuietAgent) = nothing
+
 # agent that replies AGREE to any CTReq it receives
 @agent struct CTEchoAgent end
 
@@ -394,16 +399,17 @@ end
   start(c)
   a = CTAgent()
   add(c, "cta", a)
+  add(c, "quiet", CTQuietAgent())
   req = CTReq()
-  req.recipient = AgentID("nobody")
+  req.recipient = AgentID("quiet")
   t = @elapsed @test request(a, req) === nothing
   @test 0.25 < t < 0.9
-  t = @elapsed @test (agent(a, "nobody") << CTReq()) === nothing
+  t = @elapsed @test (agent(a, "quiet") << CTReq()) === nothing
   @test 0.25 < t < 0.9
-  t = @elapsed @test_throws FjageTimeoutError get(agent(a, "nobody"), "x")
+  t = @elapsed @test_throws FjageTimeoutError get(agent(a, "quiet"), "x")
   @test 0.25 < t < 0.9
   Fjage.default_timeout(c, 100)
-  t = @elapsed @test request(a, CTReq(recipient=AgentID("nobody"))) === nothing
+  t = @elapsed @test request(a, CTReq(recipient=AgentID("quiet"))) === nothing
   @test t < 0.25
   shutdown(c)
 end

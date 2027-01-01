@@ -94,6 +94,19 @@ end)
 `fetch(b)` does not wait. It throws an `ArgumentError` if the request has not ended,
 so check `isready(b)` first. If the block threw an error, `fetch(b)` throws it.
 
+An error that ends the request is logged. This is an error thrown by the block or by
+the `ontimeout` function, or an `AuthFailureError` if the master container of a slave
+container denies the request. The `onerror` keyword changes this. `onerror = :ignore`
+does nothing, and `onerror = f` calls the function `f(err)`:
+
+```julia
+request(aid, req; onerror = err -> @warn "request failed" err) do rsp
+  @info "got $(rsp.performative)"
+end
+```
+
+`send(aid, req) do b ... end` takes the same keyword for an error thrown by its block.
+
 `isready(b)` is also `true` once the request has timed out or has been stopped. The
 value that `fetch(b)` gives is then:
 

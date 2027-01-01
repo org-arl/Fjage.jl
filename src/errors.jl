@@ -1,5 +1,5 @@
 export FjageError, FjageTimeoutError, ParameterUnavailableError, GatewayClosedError
-export ConnectionFailedError, ConnectionLostError, ProtocolError
+export ConnectionFailedError, ConnectionLostError, ProtocolError, AuthFailureError
 
 "Base type of all errors reported by Fjage."
 abstract type FjageError <: Exception end
@@ -31,6 +31,11 @@ end
 
 "A response arrived, but was not of the expected type."
 struct ProtocolError <: FjageError
+  msg::String
+end
+
+"The master container denied a request, parameter or directory operation."
+struct AuthFailureError <: FjageError
   msg::String
 end
 

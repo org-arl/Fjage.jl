@@ -55,10 +55,10 @@ Base.hash(x::AgentID, h::UInt) = hash(x.name, hash(x.istopic, h))
 
 Send a message via the gateway to the specified agent. The agentID (`aid`) specified
 must be an "owned" agentID obtained from the `agent(gw, name)` function or returned by the
-`agentforservice(gw, service)` function.
+`agentforservice(gw, service)` function. Returns `false` if the agentID has no owner.
 """
 function send(aid::AgentID, msg)
-  aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
+  aid.owner === nothing && return false
   msg.recipient = aid
   send(aid.owner, msg)
 end
@@ -70,7 +70,8 @@ end
 Send a request via the gateway to the specified agent, and wait for a response. The response is returned.
 The agentID (`aid`) specified must be an "owned" agentID obtained from the `agent(gw, name)` function
 or returned by the `agentforservice(gw, service)` function. The timeout is specified in milliseconds,
-and defaults to the default timeout of the owner (1 second unless configured).
+and defaults to the default timeout of the owner (1 second unless configured). Throws
+`ArgumentError` if the agentID has no owner.
 
 If a message type `T` is specified, the call waits for a response of type `T`, and
 the result is known to be a `Union{T,Nothing}`. `T` may be a union of message types.
@@ -110,10 +111,10 @@ reads the replies to the request using `receive(b, ...)`. The agentID (`aid`) mu
 an "owned" agentID. See the same form of `send()` for a gateway or an agent, whichever
 owns the agentID, for details.
 """
-function send(f::Function, aid::AgentID, msg)
+function send(f::Function, aid::AgentID, msg; kwargs...)
   aid.owner === nothing && throw(ArgumentError("cannot send message to an unowned agentID"))
   msg.recipient = aid
-  send(f, aid.owner, msg)
+  send(f, aid.owner, msg; kwargs...)
 end
 
 _timeout(::Nothing) = timeout[]
@@ -163,8 +164,9 @@ milliseconds, and defaults to the default timeout of the owner of the agentID.
 
 Returns `nothing` only if the agent reports the parameter with no value. Throws
 `ParameterUnavailableError` if the agent's response does not contain the parameter,
-`FjageTimeoutError` if the agent does not respond in time, and `ProtocolError` if the
-response is not a `ParameterRsp`.
+`FjageTimeoutError` if the agent does not respond in time, `ProtocolError` if the
+response is not a `ParameterRsp`, `AuthFailureError` if the master container denies
+the request, and `ArgumentError` if the agentID has no owner.
 
 If a type `T` is specified, the value is converted to a `T` in the same way as a
 message field of that type, and the result is known to be a `T`. Throws
@@ -202,9 +204,9 @@ Set parameter `param` of the agent to `value`, and return the value reported by 
 agent. The reported value may differ from the requested one, for example if the agent
 adjusts it. The `index` and `timeout` are as in `get(aid, param)`.
 
-Throws `ParameterUnavailableError` if the agent's response does not contain the
-parameter, `FjageTimeoutError` if the agent does not respond in time, and
-`ProtocolError` if the response is not a `ParameterRsp`.
+Throws `ArgumentError` if `param` or `value` is `nothing`, since the agent takes a
+request without a value as a request to get the parameter. The other errors are as
+in `get(aid, param)`.
 
 If a type `T` is specified, the reported value is converted to a `T` as in
 `get(aid, param, T)`. A `ProtocolError` for a value that cannot be converted is
@@ -212,6 +214,7 @@ thrown after the parameter has been set.
 """
 function set!(aid::AgentID, param, value; index=-1, timeout=_timeout(getfield(aid, :owner)))
   param === nothing && throw(ArgumentError("parameter name must be specified"))
+  value === nothing && throw(ArgumentError("parameter value must be specified"))
   rsp = _paramrequest(aid, ParameterReq(; param=string(param), value, index), timeout)
   _paramvalue(rsp, string(param))
 end
