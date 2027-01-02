@@ -153,14 +153,22 @@ connection is lost, the gateway reconnects automatically, unless it was created 
 `reconnect=false`. While it is reconnecting:
 
 - `send()` queues outgoing messages and returns `true`. The queue holds up to 256
-  messages. When it is full, the oldest message is dropped and a warning is logged.
+  messages. When it is full, `send()` returns `false` and the message is not queued.
+  `request()` returns `nothing` at once, as it cannot send its message.
+- `drain()` waits until the queued messages are written to the connection.
 - Calls that are waiting for a response keep waiting until their timeout. Directory
   queries that are still waiting are sent again once the connection is restored.
 
 When a gateway is closed, or loses its connection with `reconnect=false`, every
 waiting call fails with `GatewayClosedError` or `ConnectionLostError`. After that,
 `send()`, `subscribe()` and `unsubscribe()` return `false`, `close()` and `flush()`
-do nothing, and all other calls throw `GatewayClosedError`.
+do nothing, and all other calls throw `GatewayClosedError`. Messages that are still
+queued are discarded, so call `drain()` before `close()` if they must be sent. This
+includes messages sent right after the gateway is created, since it queues messages
+for a short time while it completes its connection.
+
+The master container may deny a message or a query from the gateway. A denied
+`request()`, `get()`, `set!()` or directory query throws `AuthFailureError`.
 
 ## Gateway API documentation
 

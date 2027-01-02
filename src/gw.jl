@@ -1,5 +1,5 @@
 export Gateway, agent, topic, agentforservice, agentsforservice
-export subscribe, unsubscribe, send, receive, request, Conversation
+export subscribe, unsubscribe, send, receive, request, drain, Conversation
 
 mutable struct Listener
   const filt::Any
@@ -19,8 +19,8 @@ Open a new TCP/IP gateway to communicate with fjåge agents from Julia.
 A single attempt is made to connect to the master container, and a
 `ConnectionFailedError` is thrown if it fails. If `reconnect` is `true`, the gateway
 reconnects automatically when an established connection is lost. While it is
-reconnecting, outgoing messages are queued, and calls waiting for a response keep
-waiting until their timeout.
+reconnecting, up to $(MAX_QUEUE_LEN) outgoing messages are queued, and calls waiting
+for a response keep waiting until their timeout.
 
 `timeout` is the default timeout in milliseconds for requests and parameter access,
 and `directory_timeout` is the default timeout for directory queries such as
@@ -160,6 +160,16 @@ function _query(gw::Gateway, rq, timeout)
   rsp
 end
 
+function _deny(gw::Gateway, id)
+  @lock gw.msgs_lock for l ∈ gw.listeners
+    l.filt isa Reply && l.filt.id == id || continue
+    l.failed = true
+    l.error = AuthFailureError("request denied by master container")
+    notify(l.arrival)
+  end
+  nothing
+end
+
 function _close(gw::Gateway, err)
   _shut(gw.link, err) || return
   @lock gw.msgs_lock begin
@@ -177,7 +187,7 @@ agent(gw::Gateway, name::AbstractString) = AgentID(name, false, gw)
 
 Find an agent that provides a named service. Returns `nothing` if no agent provides
 the service. Throws `FjageTimeoutError` if the master container does not respond
-within `timeout` milliseconds.
+within `timeout` milliseconds, and `AuthFailureError` if it denies the query.
 """
 function agentforservice(gw::Gateway, svc::AbstractString, timeout=gw.directory_timeout[])
   rsp = _query(gw, JsonObject("action" => "agentForService", "service" => svc), timeout)
@@ -188,7 +198,8 @@ end
     agentsforservice(gw, svc[, timeout])
 
 Find all agents that provide a named service. Throws `FjageTimeoutError` if the master
-container does not respond within `timeout` milliseconds.
+container does not respond within `timeout` milliseconds, and `AuthFailureError` if
+it denies the query.
 """
 function agentsforservice(gw::Gateway, svc::AbstractString, timeout=gw.directory_timeout[])
   rsp = _query(gw, JsonObject("action" => "agentsForService", "service" => svc), timeout)
@@ -199,7 +210,8 @@ end
     agents(gw[, timeout])
 
 Find all agents running on the master container. Throws `FjageTimeoutError` if the
-master container does not respond within `timeout` milliseconds.
+master container does not respond within `timeout` milliseconds, and
+`AuthFailureError` if it denies the query.
 """
 function agents(gw::Gateway, timeout=gw.directory_timeout[])
   rsp = _query(gw, JsonObject("action" => "agents"), timeout)
@@ -212,7 +224,7 @@ end
 Check if an agent is visible through the gateway. This includes agents running on the
 master container, and on any container or gateway connected to it. Throws
 `FjageTimeoutError` if the master container does not respond within `timeout`
-milliseconds.
+milliseconds, and `AuthFailureError` if it denies the query.
 """
 canlocateagent(gw::Gateway, aid::AgentID, timeout=gw.directory_timeout[]) = canlocateagent(gw, aid.name, timeout)
 
@@ -235,7 +247,8 @@ end
     services(gw[, timeout])
 
 Find all services available on the master container. Throws `FjageTimeoutError` if
-the master container does not respond within `timeout` milliseconds.
+the master container does not respond within `timeout` milliseconds, and
+`AuthFailureError` if it denies the query.
 """
 function services(gw::Gateway, timeout=gw.directory_timeout[])
   rsp = _query(gw, JsonObject("action" => "services"), timeout)
@@ -273,9 +286,28 @@ end
     close(gw)
 
 Close a gateway connection to the master container. Calls waiting on the gateway
-fail with `GatewayClosedError`. Closing a closed gateway does nothing.
+fail with `GatewayClosedError`. Messages that are queued while the gateway is
+connecting or reconnecting are discarded, so call `drain(gw)` first if they must be
+sent. Closing a closed gateway does nothing.
 """
 Base.close(gw::Gateway) = _close(gw, GatewayClosedError("gateway closed"))
+
+"""
+    drain(gw[, timeout])
+
+Wait until all outgoing messages queued before the call are written to the
+connection. Messages are only queued while the gateway is connecting or
+reconnecting, so the call returns at once when the gateway is connected. A new
+gateway is still connecting for a short time after it is created. The timeout is
+specified in
+milliseconds, and defaults to 5 seconds. A negative timeout waits until the gateway
+reconnects or is closed.
+
+Returns `true` if the messages were all written, and `false` if the timeout expires
+first or the gateway is closed. `true` does not mean that the messages were
+delivered. Messages that were not written when the timeout expires stay in the queue.
+"""
+drain(gw::Gateway, timeout=5000) = _drain(gw.link, timeout)
 
 # encodes Julia arrays as Base64 representation
 _array(v::AbstractArray{T}) where {T <: Union{Int8,UInt8}} = JsonObject(
@@ -413,13 +445,16 @@ _inflate(json) = _fill!(_messageclass_lookup(json["clazz"])(), _decode(json["dat
 
 Send a message via the gateway to the specified agent. The `recipient` field of the message must be
 populated with an agentID. Returns `true` if the message is accepted for transmission,
-which includes being queued while the gateway is reconnecting, and `false` if the
-gateway is closed.
+which includes being queued while the gateway is reconnecting. Returns `false` if the
+message has no recipient, if the gateway is closed, or if the gateway is reconnecting
+and its queue of outgoing messages is full.
 """
 function send(gw::Gateway, msg)
+  msg.recipient === nothing && return false
   msg.sender = gw.agentID
   clazz, data = _prepare(msg)
   json = JSON.json(JsonObject(
+    "id" => msg.messageID,
     "action" => "send",
     "relay" => true,
     "message" => JsonObject(
@@ -476,8 +511,13 @@ end
 Send a request via the gateway to the specified agent, and wait for a response. The response is returned.
 The `recipient` field of the request message (`msg`) must be populated with an agentID. The timeout
 is specified in milliseconds, and defaults to the gateway's default timeout (1 second
-unless configured). Returns `nothing` if no response arrives within the timeout. Throws
-`GatewayClosedError` if the gateway is closed, or closes while waiting.
+unless configured). Returns `nothing` if no response arrives within the timeout. If
+the gateway is reconnecting and its queue of outgoing messages is full, the request
+is not sent, and `nothing` is returned at once.
+
+Throws `GatewayClosedError` if the gateway is closed, or closes while waiting,
+`AuthFailureError` if the master container denies the request, and `ArgumentError`
+if the message has no recipient.
 
 If a message type `T` is specified, the call waits for a response of type `T`, and
 the result is known to be a `Union{T,Nothing}`. `T` may be a union of message types.
@@ -491,26 +531,32 @@ function request(gw::Gateway, msg, ::Type{T}, timeout=gw.timeout[]) where T
 end
 
 function _request(gw::Gateway, msg, filt, timeout)
-  l = _send_listening(gw, msg, filt, true)
+  l, sent = _send_listening(gw, msg, filt, true)
   try
-    @lock gw.msgs_lock _await(gw, l, nothing, _deadline(timeout))
+    @lock gw.msgs_lock _await(gw, l, nothing, _deadline(sent ? timeout : 0))
   finally
     @lock gw.msgs_lock _unlisten(gw, l)
   end
 end
 
+# listen for the replies to a message, then send it. The second value returned is false
+# if the message was not sent because the outgoing queue is full.
 function _send_listening(gw::Gateway, msg, filt, once)
+  msg.recipient === nothing && throw(ArgumentError("message has no recipient"))
   l = @lock gw.msgs_lock begin
     _isclosed(gw) && throw(GatewayClosedError("gateway is closed"))
     _listen(gw, filt, REQUEST_PRIORITY, once)
   end
   try
-    send(gw, msg) || throw(GatewayClosedError("gateway is closed"))
+    sent = send(gw, msg)
+    if !sent && _isclosed(gw)
+      throw(GatewayClosedError("gateway is closed"))
+    end
+    l, sent
   catch
     @lock gw.msgs_lock _unlisten(gw, l)
     rethrow()
   end
-  l
 end
 
 """
@@ -533,7 +579,9 @@ with a response of type `T`, and responses of other types stay in the queue.
 - A function `f` is called as `f()`, and its value is the value of the task.
 
 If the gateway is closed while waiting, the task fails with a `GatewayClosedError`.
-A request cannot be canceled.
+If the master container denies the request, the task fails with an
+`AuthFailureError`. A request that is not sent because the queue of outgoing messages
+is full is treated as one that timed out. A request cannot be canceled.
 
 # Examples:
 ```julia
@@ -560,8 +608,8 @@ end
 
 function _request(f, gw::Gateway, msg, filt, timeout, ontimeout)
   _check_ontimeout(ontimeout)
-  l = _send_listening(gw, msg, filt, true)
-  deadline = _deadline(timeout)
+  l, sent = _send_listening(gw, msg, filt, true)
+  deadline = _deadline(sent ? timeout : 0)
   @async begin
     rsp = try
       @lock gw.msgs_lock _await(gw, l, nothing, deadline)
@@ -603,7 +651,9 @@ reads them, the oldest are dropped.
 `fetch(task)` gives the value of the block. An error thrown by the block fails the
 task, and is not logged, so wrap the call in `errormonitor()` if nothing waits for
 the task. If the gateway is closed while the block waits for a reply, `receive(c, ...)`
-throws a `GatewayClosedError`.
+throws a `GatewayClosedError`. If the master container denies the request,
+`receive(c, ...)` throws an `AuthFailureError`. If the request is not sent because
+the queue of outgoing messages is full, the block runs but gets no replies.
 
 # Examples:
 ```julia
@@ -618,7 +668,7 @@ end)
 ```
 """
 function send(f::Function, gw::Gateway, msg::Message)
-  l = _send_listening(gw, msg, Reply{Message}(msg.messageID), false)
+  l, _ = _send_listening(gw, msg, Reply{Message}(msg.messageID), false)
   @async try
     f(Conversation(gw, l))
   finally
@@ -638,7 +688,8 @@ function that takes a message and returns `true` or `false`. The timeout is
 specified in milliseconds. If no timeout is specified, the call does not wait. If a
 negative timeout is specified, the call waits until a matching reply arrives.
 Returns `nothing` if no matching reply arrives within the timeout. Throws
-`GatewayClosedError` if the gateway is closed, or closes while waiting.
+`GatewayClosedError` if the gateway is closed, or closes while waiting, and
+`AuthFailureError` if the master container denied the request.
 """
 receive(c::Conversation, timeout::Int=0) = _receive(c, nothing, timeout)
 receive(c::Conversation, filt, timeout=0) = _receive(c, filt, timeout)

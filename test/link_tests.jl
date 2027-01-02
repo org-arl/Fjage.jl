@@ -60,6 +60,8 @@ function serve(handler, sock, n)
   end
 end
 
+deny(sock, json) = haskey(json, "id") && haskey(json, "action") && answer(sock, json, Dict("auth" => false))
+
 answer(sock, json, rsp) = println(sock, JSON.json(merge(Dict{String,Any}("id" => json["id"], "inResponseTo" => json["action"]), rsp)))
 
 isquery(json, action) = get(json, "action", nothing) == action && haskey(json, "id")
@@ -87,7 +89,7 @@ end
 
 @testset "error types" begin
   for T ∈ (FjageTimeoutError, ParameterUnavailableError, GatewayClosedError, ConnectionFailedError,
-      ConnectionLostError, ProtocolError)
+      ConnectionLostError, ProtocolError, AuthFailureError)
     @test T <: FjageError
     @test sprint(showerror, T("oops")) == "$(nameof(T)): oops"
   end
@@ -182,6 +184,8 @@ end
   close(gw.link.sock)
   @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="one")) == true
   @test send(gw, ShellExecReq(recipient=AgentID("shell"), command="two")) == true
+  @test drain(gw, 10000) == true
+  @test drain(gw, 0) == true
   rsp = request(gw, ShellExecReq(recipient=AgentID("shell"), command="ask"), 10000)
   @test rsp isa Message
   @test canlocateagent(gw, "a") == true
@@ -190,20 +194,105 @@ end
   @test (@test_deprecated containsagent(gw, "a")) == true
   @test (@test_deprecated containsagent(gw, AgentID("b"))) == false
   @test [take!(received) for _ ∈ 1:3] == ["one", "two", "ask"]
-  # a full queue drops the oldest messages
+  # a full queue refuses new messages, and keeps the ones it has
   lock(gw.link.lock) do
     gw.link.state = :reconnecting
-    @test_logs (:warn, r"queue full") for i ∈ 1:Fjage.MAX_QUEUE_LEN+2
-      send(gw, ShellExecReq(recipient=AgentID("shell"), command=string(i)))
-    end
+    queued = [send(gw, ShellExecReq(recipient=AgentID("shell"), command=string(i))) for i ∈ 1:Fjage.MAX_QUEUE_LEN]
+    @test all(queued)
+    extra = ShellExecReq(recipient=AgentID("shell"), command="extra")
+    @test send(gw, extra) == false
+    @test request(gw, extra, -1) === nothing
+    @test_throws FjageTimeoutError get(agent(gw, "shell"), "x"; timeout=-1)
+    @test_throws FjageTimeoutError set!(agent(gw, "shell"), "x", 1; timeout=-1)
+    @test fetch(request(rsp -> rsp, gw, extra, -1; ontimeout=() -> :timedout)) === :timedout
     @test length(gw.link.outbox) == Fjage.MAX_QUEUE_LEN
-    @test occursin("\"3\"", first(gw.link.outbox))
+    @test occursin("\"1\"", first(gw.link.outbox))
+    @test drain(gw, 0) == false
+    @test drain(gw, 100) == false
+    @test length(gw.link.outbox) == Fjage.MAX_QUEUE_LEN
     empty!(gw.link.outbox)
     @test subscribe(gw, topic(gw, "queued")) == true
     @test isempty(gw.link.outbox)
   end
+  waiting = @async drain(gw, -1)
+  sleep(0.1)
+  @test !istaskdone(waiting)
   close(gw)
+  @test fetch(waiting) == false
+  @test drain(gw) == false
   @test isempty(gw.link.outbox)
+  close(server)
+end
+
+@testset "Gateway drain while the master container reads slowly" begin
+  server = Sockets.listen(Sockets.IPv4(127, 0, 0, 1), 0)
+  port = Int(Sockets.getsockname(server)[2])
+  socks = Sockets.TCPSocket[]
+  @async while isopen(server)
+    push!(socks, try Sockets.accept(server) catch; break end)
+  end
+  gw = Gateway("127.0.0.1", port)
+  @test drain(gw, 10000) == true
+  close(gw.link.sock)
+  big = repeat("x", 2^20)
+  @test all(send(gw, ShellExecReq(recipient=AgentID("shell"), command=big)) for _ ∈ 1:50)
+  t = @elapsed @test drain(gw, 500) == false
+  @test t < 3.0
+  foreach(close, socks)
+  close(gw)
+  close(server)
+end
+
+@testset "Gateway denied requests" begin
+  server, port = fakemaster((sock, json, n) -> deny(sock, json))
+  gw = Gateway("127.0.0.1", port)
+  shell = agent(gw, "shell")
+  @test_throws AuthFailureError agents(gw)
+  @test_throws AuthFailureError services(gw)
+  @test_throws AuthFailureError agentforservice(gw, "svc")
+  @test_throws AuthFailureError agentsforservice(gw, "svc")
+  @test_throws AuthFailureError canlocateagent(gw, "shell")
+  @test send(gw, ShellExecReq(recipient=shell)) == true
+  @test_throws AuthFailureError request(gw, ShellExecReq(recipient=shell), 10000)
+  @test_throws AuthFailureError request(shell, ShellExecReq(), -1)
+  @test_throws AuthFailureError get(shell, "x"; timeout=10000)
+  @test_throws AuthFailureError set!(shell, "x", 1; timeout=10000)
+  @test shell.x === nothing
+  task = request(rsp -> rsp, shell, ShellExecReq(), 10000)
+  @test_throws TaskFailedException fetch(task)
+  @test first(current_exceptions(task)).exception isa AuthFailureError
+  task = send(shell, ShellExecReq()) do c
+    outcome(() -> receive(c, 10000)), outcome(() -> receive(c, 10000))
+  end
+  @test all(ex -> ex isa AuthFailureError, fetch(task))
+  close(gw)
+  close(server)
+end
+
+@testset "Gateway invalid arguments" begin
+  commands = Channel{Any}(10)
+  server, port = fakemaster() do sock, json, n
+    issend(json) && put!(commands, get(json["message"]["data"], "command", nothing))
+  end
+  gw = Gateway("127.0.0.1", port)
+  shell = agent(gw, "shell")
+  loose = AgentID("shell")
+  @test send(gw, ShellExecReq()) == false
+  @test_throws ArgumentError request(gw, ShellExecReq(), 100)
+  @test_throws ArgumentError request(rsp -> rsp, gw, ShellExecReq(), 100)
+  @test_throws ArgumentError send(c -> nothing, gw, ShellExecReq())
+  @test send(loose, ShellExecReq()) == false
+  @test_throws ArgumentError request(loose, ShellExecReq())
+  @test_throws ArgumentError loose << ShellExecReq()
+  @test_throws ArgumentError get(loose, "x")
+  @test_throws ArgumentError set!(loose, "x", 1)
+  @test loose.x === nothing
+  @test_throws ArgumentError set!(shell, "x", nothing)
+  @test_throws ArgumentError setproperty!(shell, :x, nothing)
+  @test isempty(gw.listeners)
+  @test send(shell, ShellExecReq(command="valid")) == true
+  @test take!(commands) == "valid"
+  close(gw)
   close(server)
 end
 
@@ -589,8 +678,79 @@ end
   @test send(a, ShellExecReq(recipient=AgentID("remote"), command="two")) == true
   @test timedwait(() -> isready(received), 10.0) === :ok
   @test [take!(received) for _ ∈ 1:2] == ["one", "two"]
+  # a request that cannot be queued ends at once
+  lock(c.link.lock) do
+    c.link.state = :reconnecting
+    append!(c.link.outbox, fill("{}", Fjage.MAX_QUEUE_LEN))
+    extra = ShellExecReq(recipient=AgentID("remote"), command="extra")
+    @test send(a, extra) == false
+    @test request(a, extra, -1) === nothing
+    b = request(rsp -> rsp, a, extra, -1; ontimeout=() -> :timedout)
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test fetch(b) === :timedout
+    b = send(b -> receive(b, 100), a, extra)
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test fetch(b) === nothing
+    # a message that reaches a local subscriber is sent, even if the master cannot get it
+    news = topic("news")
+    subscribe(a, news)
+    @test send(a, ShellExecReq(recipient=news)) == true
+    @test send(a, ShellExecReq(recipient=topic("unheard"))) == false
+    unsubscribe(a, news)
+    empty!(c.link.outbox)
+    c.link.state = :connected
+  end
   shutdown(c)
   @test send(a, ShellExecReq(recipient=AgentID("remote"), command="three")) == false
+  close(server)
+end
+
+@testset "SlaveContainer denied requests" begin
+  greeted = Set{Sockets.TCPSocket}()
+  server, port = fakemaster() do sock, json, n
+    greet(greeted, sock, json)
+    deny(sock, json)
+  end
+  c = SlaveContainer("127.0.0.1", port)
+  a = LTAgent()
+  add(c, "local", a)
+  start(c)
+  remote = AgentID("remote")
+  @test_throws AuthFailureError agentforservice(a, "svc")
+  @test_throws AuthFailureError agentsforservice(a, "svc")
+  @test_throws AuthFailureError canlocateagent(c, "remote")
+  @test_throws AuthFailureError ps(c)
+  @test_throws AuthFailureError add(c, "late", LTAgent())
+  @test !containsagent(c, "late")
+  @test send(a, ShellExecReq(recipient=remote)) == true
+  @test send(a, ShellExecReq()) == false
+  @test send(c, ShellExecReq()) == false
+  @test request(a, ShellExecReq(), -1) === nothing
+  @test_throws AuthFailureError request(a, ShellExecReq(recipient=remote), 10000)
+  @test_logs (:error, r"AuthFailureError") begin
+    b = request(rsp -> rsp, a, ShellExecReq(recipient=remote), 10000)
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test_throws AuthFailureError fetch(b)
+  end
+  errors = Channel{Any}(10)
+  @test_logs begin
+    b = request(rsp -> rsp, a, ShellExecReq(recipient=remote), 10000; onerror=:ignore)
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test_throws AuthFailureError fetch(b)
+    b = request(rsp -> rsp, a, ShellExecReq(recipient=remote), 10000; onerror=err -> put!(errors, err))
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test_throws AuthFailureError fetch(b)
+    @test take!(errors) isa AuthFailureError
+    b = send(a, ShellExecReq(recipient=remote)) do b
+      outcome(() -> receive(b, 10000)), outcome(() -> receive(b, 10000))
+    end
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test all(ex -> ex isa AuthFailureError, fetch(b))
+    b = send(b -> receive(b, 10000), AgentID("remote", a), ShellExecReq(); onerror=err -> put!(errors, err))
+    @test timedwait(() -> isready(b), 10.0) === :ok
+    @test take!(errors) isa AuthFailureError
+  end
+  shutdown(c)
   close(server)
 end
 

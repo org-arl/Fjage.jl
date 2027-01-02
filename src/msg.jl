@@ -234,6 +234,12 @@ function _check_ontimeout(ontimeout)
   nothing
 end
 
+function _check_onerror(onerror)
+  onerror ∈ (:log, :ignore) || onerror isa Function || throw(ArgumentError(
+    "onerror must be :log, :ignore or a function, got $(repr(onerror))"))
+  nothing
+end
+
 function _timedout(f, ontimeout, owner, req)
   ontimeout === :warn && return @warn "[$(owner)] No reply to $(req)"
   ontimeout === :ignore && return nothing

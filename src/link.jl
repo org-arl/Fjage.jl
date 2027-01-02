@@ -17,16 +17,17 @@ mutable struct Link
   const reconnect::Bool
   sock::TCPSocket
   state::Symbol                       # :connecting, :connected, :reconnecting or :closed
-  dropwarned::Bool                    # a queue overflow was already reported in this outage
   const outbox::Vector{String}        # lines waiting for a connection
   const pending::Dict{String,Query}   # unanswered queries by id
   const lock::ReentrantLock           # guards sock, state and outbox, and serializes writes
   const pendinglock::ReentrantLock    # guards pending
+  backlog::Symbol                     # :pending, :none or :closed; what _drain waits on
+  const settled::Threads.Condition    # guards backlog, with a lock that is never held during a write
 end
 
 function Link(host, port, reconnect)
-  Link(string(host), port, reconnect, TCPSocket(), :closed, false, String[], Dict{String,Query}(),
-    ReentrantLock(), ReentrantLock())
+  Link(string(host), port, reconnect, TCPSocket(), :closed, String[], Dict{String,Query}(),
+    ReentrantLock(), ReentrantLock(), :pending, Threads.Condition())
 end
 
 # make the single first connection attempt
@@ -39,7 +40,7 @@ function _open(link::Link)
   lock(link.lock) do
     link.sock = sock
     link.state = :connecting
-    link.dropwarned = false
+    _mark(link, :pending)
   end
   nothing
 end
@@ -56,20 +57,45 @@ function _write(link::Link, s)
 end
 
 function _enqueue(link::Link, s)
+  length(link.outbox) < MAX_QUEUE_LEN || return false
   push!(link.outbox, s)
-  length(link.outbox) > MAX_QUEUE_LEN || return
-  popfirst!(link.outbox)
-  link.dropwarned || @warn "Outgoing queue full; dropping oldest messages"
-  link.dropwarned = true
+  _mark(link, :pending)
+  true
 end
 
-# send a line to the master, or queue it until connected; false only if the link is closed
+# record whether lines are waiting to be written, and wake the tasks waiting in _drain
+function _mark(link::Link, backlog)
+  @lock link.settled begin
+    link.backlog = backlog
+    notify(link.settled)
+  end
+end
+
+# send a line to the master, or queue it until connected; false if the link is closed
+# or the queue is full
 function _transmit(link::Link, s)
   lock(link.lock) do
     link.state === :closed && return false
     link.state === :connected && _write(link, s) && return true
     _enqueue(link, s)
-    true
+  end
+end
+
+# wait until every line queued for a connection is written; false if the timeout
+# expires first or the link is closed
+function _drain(link::Link, timeout)
+  remaining = _deadline(timeout) - _monotonic()
+  wake = _ -> @lock link.settled notify(link.settled)
+  timer = isfinite(remaining) ? Timer(wake, max(remaining, 0)) : nothing
+  try
+    @lock link.settled while true
+      link.backlog === :closed && return false
+      link.backlog === :none && return true
+      timer === nothing || isopen(timer) || return false
+      wait(link.settled)
+    end
+  finally
+    timer === nothing || close(timer)
   end
 end
 
@@ -132,6 +158,7 @@ function _shut(link::Link, outcome)
     link.state = :closed
     empty!(link.outbox)
     close(link.sock)
+    _mark(link, :closed)
     true
   end
   closing || return false
@@ -179,7 +206,7 @@ function _handshake(gw)
     end
     isopen(link.sock) || return
     link.state = :connected
-    link.dropwarned = false
+    _mark(link, :none)
   end
 end
 
@@ -187,6 +214,7 @@ function _reconnect(link::Link)
   retrying = lock(link.lock) do
     (link.state === :closed || !link.reconnect) && return false
     link.state = :reconnecting
+    _mark(link, :pending)
     true
   end
   retrying || return false
@@ -224,7 +252,7 @@ function _process(gw, s)
   link = gw.link
   q = haskey(json, "id") ? lock(() -> get(link.pending, json["id"], nothing), link.pendinglock) : nothing
   if q !== nothing
-    _answer(q, json)
+    _answer(q, _denied(json) ? AuthFailureError("denied by master container") : json)
   elseif haskey(json, "action")
     action = json["action"]
     if action == "agents"
@@ -251,11 +279,15 @@ function _process(gw, s)
     elseif action == "shutdown"
       _shutdown(gw)
     end
+  elseif _denied(json) && haskey(json, "id")
+    _deny(gw, json["id"])
   elseif get(json, "alive", false) === true
     _transmit(link, "{\"alive\": true}")
     _alive(gw)
   end
 end
+
+_denied(json) = get(json, "auth", nothing) === false
 
 # task monitoring incoming JSON messages from master container
 function _run(gw)

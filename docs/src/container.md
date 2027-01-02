@@ -44,8 +44,12 @@ folder for reference.
 A slave container connects to its master container when it is started, and `start()`
 throws `ConnectionFailedError` if the attempt fails. If the connection is lost later,
 the container reconnects automatically, unless it was created with `reconnect=false`.
-While it is reconnecting, messages for remote agents are queued, and queries to the
-master container keep waiting until their timeout.
+While it is reconnecting, up to 256 messages for remote agents are queued, and
+queries to the master container keep waiting until their timeout. When the queue is
+full, `send()` returns `false` and the message is not queued.
+
+The master container may deny a message or a query from the container. A denied
+query, or a denied `request()` by an agent, throws `AuthFailureError`.
 
 Queries to the master container (`agentforservice()`, `agentsforservice()`, `ps()`
 and `canlocateagent()`) take an optional timeout in milliseconds, and throw

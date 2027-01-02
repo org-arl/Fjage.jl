@@ -19,6 +19,11 @@ function Fjage.processrequest(a::RTWorker, req::RTReq)
   Message(req, Performative.AGREE)
 end
 
+# agent that never replies
+@agent struct RTQuiet end
+
+Fjage.init(::RTQuiet) = nothing
+
 # agent that records every message reaching its default message handler
 @agent struct RTClient
   seen::Vector{Message} = Message[]
@@ -46,6 +51,7 @@ function rtcontainer()
   a = RTClient()
   add(c, "client", a)
   add(c, "worker", RTWorker())
+  add(c, "nobody", RTQuiet())
   c, a
 end
 
@@ -124,6 +130,45 @@ end
     @test rtwait(() -> done(b))
   end
   @test !isready(called)
+  shutdown(c)
+end
+
+@testset "onerror (agent)" begin
+  c, a = rtcontainer()
+  errors = Channel{Any}(10)
+  @test_logs (:error, r"oops") begin
+    b = request(rsp -> error("oops"), a, rtreq())
+    @test rtwait(() -> isready(b))
+    @test_throws ErrorException fetch(b)
+  end
+  @test_logs begin
+    b = request(rsp -> error("oops"), a, rtreq(); onerror=:ignore)
+    @test rtwait(() -> isready(b))
+    @test_throws ErrorException fetch(b)
+    b = request(rsp -> error("oops"), a, rtreq(); onerror=err -> put!(errors, (err, islocked(a._lock))))
+    @test rtwait(() -> isready(b))
+    err, locked = take!(errors)
+    @test err isa ErrorException
+    @test locked
+    b = request(rsp -> rsp, a, rtreq(0, "nobody"), 100; ontimeout=() -> error("late"), onerror=err -> put!(errors, err))
+    @test rtwait(() -> isready(b))
+    @test take!(errors) isa ErrorException
+    b = send(b -> error("oops"), a, rtreq(); onerror=:ignore)
+    @test rtwait(() -> isready(b))
+    @test_throws ErrorException fetch(b)
+    b = send(b -> error("oops"), a, rtreq(); onerror=err -> put!(errors, err))
+    @test rtwait(() -> isready(b))
+    @test take!(errors) isa ErrorException
+  end
+  @test_logs (:error, r"handler") begin
+    b = request(rsp -> error("oops"), a, rtreq(); onerror=err -> error("handler"))
+    @test rtwait(() -> isready(b))
+    @test_throws ErrorException fetch(b)
+  end
+  for onerror ∈ (nothing, :bogus, "log")
+    @test_throws ArgumentError request(rsp -> rsp, a, rtreq(); onerror)
+    @test_throws ArgumentError send(b -> nothing, a, rtreq(); onerror)
+  end
   shutdown(c)
 end
 

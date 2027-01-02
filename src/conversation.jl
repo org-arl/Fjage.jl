@@ -1,8 +1,8 @@
 export ConversationBehavior
 
-const ReplyChannel = Channel{Union{Message,Nothing}}
+const ReplyChannel = Channel{Union{Message,Nothing,AuthFailureError}}
 
-mutable struct ReplyBehavior{M<:Message,F,O} <: Behavior
+mutable struct ReplyBehavior{M<:Message,F,O,E} <: Behavior
   agent::Union{Nothing,Agent}
   block::Union{Nothing,Threads.Condition}
   timer::Union{Nothing,Timer}
@@ -13,6 +13,7 @@ mutable struct ReplyBehavior{M<:Message,F,O} <: Behavior
   const deadline::Float64
   const action::F
   const ontimeout::O
+  const onerror::E
   value::Any
   failed::Bool
   ready::Bool
@@ -28,6 +29,8 @@ mutable struct ConversationBehavior <: Behavior
   const replies::ReplyChannel
   const unread::Vector{Message}
   const action::Any
+  const onerror::Any
+  denial::Union{Nothing,AuthFailureError}
   task::Union{Nothing,Task}
   interrupts::Int
   value::Any
@@ -38,8 +41,8 @@ end
 const BlockBehavior = Union{ReplyBehavior,ConversationBehavior}
 
 """
-    b = request(a::Agent, msg::Message[, timeout::Int]; ontimeout=:warn) do rsp ... end
-    b = request(a::Agent, msg::Message, T[, timeout::Int]; ontimeout=:warn) do rsp ... end
+    b = request(a::Agent, msg::Message[, timeout::Int]; ontimeout=:warn, onerror=:log) do rsp ... end
+    b = request(a::Agent, msg::Message, T[, timeout::Int]; ontimeout=:warn, onerror=:log) do rsp ... end
 
 Send a request, and return at once. The block is called later with the response,
 while holding the lock of the agent, as for any behavior. A behavior is added to the
@@ -55,6 +58,19 @@ behaviors of the agent.
 - `:ignore` does nothing.
 - `:call` calls the block with `nothing`.
 - A function `f` is called as `f()`, while holding the lock of the agent.
+
+A request that cannot be sent is treated as one that timed out, without waiting for
+the timeout.
+
+The request ends with an error if the block or the `ontimeout` function throws one.
+In a slave container, it also ends with an `AuthFailureError`, without calling the
+block, if the master container denies the request. `onerror` decides what happens
+then:
+- `:log` logs the error.
+- `:ignore` does nothing.
+- A function `f` is called as `f(err)`, while holding the lock of the agent.
+
+In each case, `fetch(b)` throws the error.
 
 The request has priority over the other behaviors of the agent for its response.
 Once the request has ended, whether by a response, a timeout or `stop(b)`,
@@ -73,24 +89,27 @@ request(aid, req, MyRsp, 1000; ontimeout = :call) do rsp
 end
 ```
 """
-function request(f::Function, a::Agent, msg::Message, timeout::Int=_timeout(a); ontimeout=:warn)
-  _request(f, a, msg, Reply{Message}(msg.messageID), timeout, ontimeout)
+function request(f::Function, a::Agent, msg::Message, timeout::Int=_timeout(a); ontimeout=:warn, onerror=:log)
+  _request(f, a, msg, Reply{Message}(msg.messageID), timeout, ontimeout, onerror)
 end
 
-function request(f::Function, a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a); ontimeout=:warn) where T
-  _request(f, a, msg, Reply{T}(msg.messageID), timeout, ontimeout)
+function request(f::Function, a::Agent, msg::Message, ::Type{T}, timeout::Int=_timeout(a); ontimeout=:warn,
+    onerror=:log
+) where T
+  _request(f, a, msg, Reply{T}(msg.messageID), timeout, ontimeout, onerror)
 end
 
-function _request(f, a::Agent, msg, filt, timeout, ontimeout)
+function _request(f, a::Agent, msg, filt, timeout, ontimeout, onerror)
   _check_ontimeout(ontimeout)
+  _check_onerror(onerror)
   replies = ReplyChannel(1)
   b = ReplyBehavior(nothing, nothing, nothing, false, 0, msg, replies, _deadline(timeout), f, ontimeout,
-    nothing, false, false)
+    onerror, nothing, false, false)
   _send_listening(a, b, msg, filt)
 end
 
 """
-    b = send(a::Agent, msg::Message) do b ... end
+    b = send(a::Agent, msg::Message; onerror=:log) do b ... end
 
 Send a request, and return at once. The block runs later, and reads the replies to
 the request one at a time using `receive(b, ...)`, where `b` is the
@@ -105,6 +124,12 @@ has ended, `isready(b)` is `true` and `fetch(b)` gives its value.
 At most $(MAX_QUEUE_LEN) unread replies are kept. If more arrive before the block
 reads them, the oldest are dropped.
 
+If the block throws an error, `onerror` decides what happens, as for
+`request(a, msg) do rsp ... end`. In a slave container, `receive(b, ...)` throws an
+`AuthFailureError` in the block if the master container denies the request.
+
+If the message cannot be sent, the block still runs, and gets no replies.
+
 # Examples:
 ```julia
 send(aid, req) do b
@@ -117,10 +142,11 @@ send(aid, req) do b
 end
 ```
 """
-function send(f::Function, a::Agent, msg::Message)
+function send(f::Function, a::Agent, msg::Message; onerror=:log)
+  _check_onerror(onerror)
   filt = Reply{Message}(msg.messageID)
-  b = ConversationBehavior(nothing, nothing, nothing, false, 0, filt, ReplyChannel(1), Message[], f, nothing, 0,
-    nothing, false, false)
+  b = ConversationBehavior(nothing, nothing, nothing, false, 0, filt, ReplyChannel(1), Message[], f, onerror,
+    nothing, nothing, 0, nothing, false, false)
   _send_listening(a, b, msg, filt)
 end
 
@@ -129,7 +155,7 @@ function _send_listening(a::Agent, b, msg, filt)
   (c === nothing || !isrunning(c)) && throw(ArgumentError("Agent not running"))
   _listen(a, b.replies, filt, REQUEST_PRIORITY)
   try
-    send(a, msg)
+    send(a, msg) || _wake(a, b.replies)
     add(a, b)
   catch
     _unlisten(a, b.replies, Message[])
@@ -202,7 +228,13 @@ end
 function _fail(b::BlockBehavior, a::Agent, ex)
   b.value = ex
   b.failed = true
-  reconnect(container(a), ex) || logerror(a)
+  onerror = b.onerror
+  onerror === :ignore && return
+  if onerror === :log
+    reconnect(container(a), ex) || logerror(a)
+  else
+    logerror(() -> lock(() -> onerror(ex), a._lock), a)
+  end
 end
 
 function stop(b::BlockBehavior)
@@ -221,7 +253,9 @@ function action(b::ReplyBehavior)
   try
     rsp = take!(b.replies)
     if done(b)
-      rsp === nothing || push!(unread, rsp)
+      rsp isa Message && push!(unread, rsp)
+    elseif rsp isa AuthFailureError
+      throw(rsp)
     elseif rsp === nothing
       b.value = lock(() -> _timedout(b.action, b.ontimeout, a, b.request), a._lock)
     else
@@ -281,7 +315,8 @@ The filter may be a message class, which may be a union of message classes, or a
 function that takes a message and returns `true` or `false`. The timeout is
 specified in milliseconds. If no timeout is specified, the call does not wait. If a
 negative timeout is specified, the call waits until a matching reply arrives.
-Returns `nothing` if no matching reply arrives within the timeout.
+Returns `nothing` if no matching reply arrives within the timeout. In a slave
+container, throws `AuthFailureError` if the master container denied the request.
 
 The lock of the agent is released while this function waits, and taken again
 before it returns.
@@ -307,6 +342,7 @@ function _receive(b::ConversationBehavior, filt, timeout)
   while true
     _collect(b)
     done(b) && _interrupt(b, "receive()")
+    b.denial === nothing || throw(b.denial)
     idx = findfirst(msg -> _matches(filt, msg), b.unread)
     idx === nothing || return popat!(b.unread, idx)
     remaining = deadline - _monotonic()
@@ -319,7 +355,7 @@ function _receive(b::ConversationBehavior, filt, timeout)
       lock(a._lock)
       timer === nothing || close(timer)
     end
-    msg === nothing || _keep(b, msg)
+    _keep(b, msg)
   end
 end
 
@@ -327,8 +363,7 @@ function _collect(b::ConversationBehavior)
   a = b.agent
   lock(a._processmsg) do
     while isready(b.replies)
-      msg = take!(b.replies)
-      msg === nothing || _keep(b, msg)
+      _keep(b, take!(b.replies))
     end
     filter!(a._msgqueue) do msg
       mine = _matches(b.filt, msg) && !_listener_waiting(a, msg, REQUEST_PRIORITY)
@@ -338,6 +373,9 @@ function _collect(b::ConversationBehavior)
   end
   nothing
 end
+
+_keep(::ConversationBehavior, ::Nothing) = nothing
+_keep(b::ConversationBehavior, err::AuthFailureError) = (b.denial = err; nothing)
 
 function _keep(b::ConversationBehavior, msg::Message)
   push!(b.unread, msg)
