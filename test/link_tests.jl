@@ -224,6 +224,25 @@ end
   close(server)
 end
 
+@testset "Gateway drain while the master container reads slowly" begin
+  server = Sockets.listen(Sockets.IPv4(127, 0, 0, 1), 0)
+  port = Int(Sockets.getsockname(server)[2])
+  socks = Sockets.TCPSocket[]
+  @async while isopen(server)
+    push!(socks, try Sockets.accept(server) catch; break end)
+  end
+  gw = Gateway("127.0.0.1", port)
+  @test drain(gw, 10000) == true
+  close(gw.link.sock)
+  big = repeat("x", 2^20)
+  @test all(send(gw, ShellExecReq(recipient=AgentID("shell"), command=big)) for _ ∈ 1:50)
+  t = @elapsed @test drain(gw, 500) == false
+  @test t < 3.0
+  foreach(close, socks)
+  close(gw)
+  close(server)
+end
+
 @testset "Gateway denied requests" begin
   server, port = fakemaster((sock, json, n) -> deny(sock, json))
   gw = Gateway("127.0.0.1", port)

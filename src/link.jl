@@ -21,13 +21,13 @@ mutable struct Link
   const pending::Dict{String,Query}   # unanswered queries by id
   const lock::ReentrantLock           # guards sock, state and outbox, and serializes writes
   const pendinglock::ReentrantLock    # guards pending
-  const settled::Threads.Condition    # on lock; notified when the link connects or closes
+  backlog::Symbol                     # :pending, :none or :closed; what _drain waits on
+  const settled::Threads.Condition    # guards backlog, with a lock that is never held during a write
 end
 
 function Link(host, port, reconnect)
-  guard = ReentrantLock()
-  Link(string(host), port, reconnect, TCPSocket(), :closed, String[], Dict{String,Query}(), guard,
-    ReentrantLock(), Threads.Condition(guard))
+  Link(string(host), port, reconnect, TCPSocket(), :closed, String[], Dict{String,Query}(),
+    ReentrantLock(), ReentrantLock(), :pending, Threads.Condition())
 end
 
 # make the single first connection attempt
@@ -40,6 +40,7 @@ function _open(link::Link)
   lock(link.lock) do
     link.sock = sock
     link.state = :connecting
+    _mark(link, :pending)
   end
   nothing
 end
@@ -58,7 +59,16 @@ end
 function _enqueue(link::Link, s)
   length(link.outbox) < MAX_QUEUE_LEN || return false
   push!(link.outbox, s)
+  _mark(link, :pending)
   true
+end
+
+# record whether lines are waiting to be written, and wake the tasks waiting in _drain
+function _mark(link::Link, backlog)
+  @lock link.settled begin
+    link.backlog = backlog
+    notify(link.settled)
+  end
 end
 
 # send a line to the master, or queue it until connected; false if the link is closed
@@ -75,12 +85,12 @@ end
 # expires first or the link is closed
 function _drain(link::Link, timeout)
   remaining = _deadline(timeout) - _monotonic()
-  wake = _ -> lock(() -> notify(link.settled), link.lock)
+  wake = _ -> @lock link.settled notify(link.settled)
   timer = isfinite(remaining) ? Timer(wake, max(remaining, 0)) : nothing
   try
-    @lock link.lock while true
-      link.state === :closed && return false
-      link.state === :connected && isempty(link.outbox) && return true
+    @lock link.settled while true
+      link.backlog === :closed && return false
+      link.backlog === :none && return true
       timer === nothing || isopen(timer) || return false
       wait(link.settled)
     end
@@ -148,7 +158,7 @@ function _shut(link::Link, outcome)
     link.state = :closed
     empty!(link.outbox)
     close(link.sock)
-    notify(link.settled)
+    _mark(link, :closed)
     true
   end
   closing || return false
@@ -196,7 +206,7 @@ function _handshake(gw)
     end
     isopen(link.sock) || return
     link.state = :connected
-    notify(link.settled)
+    _mark(link, :none)
   end
 end
 
@@ -204,6 +214,7 @@ function _reconnect(link::Link)
   retrying = lock(link.lock) do
     (link.state === :closed || !link.reconnect) && return false
     link.state = :reconnecting
+    _mark(link, :pending)
     true
   end
   retrying || return false
